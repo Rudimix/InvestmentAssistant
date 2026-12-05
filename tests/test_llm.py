@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from dataclasses import replace
 
 import httpx
 
@@ -177,6 +178,21 @@ class ClientErrorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(seen[0].url), "https://llm.example/v1/chat/completions")
         self.assertEqual(seen[0].headers["authorization"], "Bearer k")
         self.assertNotIn("tools", json.loads(seen[0].content))
+
+    async def test_base_and_full_endpoint_keep_query_without_duplicate_path(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            for path in ("/gateway/v1/", "/gateway/v1/chat/completions", "/gateway/v1/chat/completions/"):
+                with self.subTest(path=path):
+                    settings = replace(SETTINGS, base_url="https://llm.example" + path + "?api-version=2026")
+                    await ChatCompletionsClient(settings, http).complete([], [])
+                    self.assertEqual(str(requests[-1].url),
+                                     "https://llm.example/gateway/v1/chat/completions?api-version=2026")
 
 
 if __name__ == "__main__":

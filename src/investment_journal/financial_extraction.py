@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 import re
 
+import pdfplumber
 from pypdf import PdfReader
 
 from .models import EvidenceChunk, EvidenceDocument, FinancialFact
@@ -25,11 +26,82 @@ METRICS = {
     "денежные средства и их эквиваленты": "cash",
 }
 STOCK_METRICS = {"assets", "equity", "customer_deposits", "loans", "total_debt", "cash"}
+PDF_FACT_SECTION = "Финансовая отчётность · основная форма"
+LEGACY_FACT_SECTION = "Финансовая отчётность"
+PDF_LAYOUT_VERSION = "pdfplumber-main-statements-v1"
+FORM_TITLES = {
+    r"отчет о финансовом положении|бухгалтерский баланс": STOCK_METRICS,
+    r"отчет о (?:прибылях и убытках|финансовых результатах|совокупном доходе|прибыли или убытке)": {
+        "revenue", "net_profit", "net_interest_income", "net_fee_income", "ebitda", "adjusted_ebitda",
+    },
+    r"отчет о движении денежных средств": {"operating_cash_flow"},
+}
+YEAR = re.compile(r"\b20\d{2}\b")
+CELL = re.compile(r"\S(?:\S| (?=\S))*")
+DATE_LABEL = re.compile(r"\b\d{1,2}\s+(?:" + "|".join(MONTHS) + r")\b", re.IGNORECASE)
+
+
+def _form_metrics(text: str) -> set[str]:
+    title = next((" ".join(line.split()) for line in text.splitlines() if line.strip()), "").casefold().replace("ё", "е")
+    prefix = r"(?:(?:обобщенный|консолидированный|сокращенный|промежуточный|отдельный)\s+)*"
+    for form, metrics in FORM_TITLES.items():
+        if re.match(prefix + "(?:" + form + r")\b", title):
+            return metrics
+    return set()
 
 
 def extract_pdf_pages(content: bytes) -> list[str]:
-    """Сохранить столбцы PDF в текстовом представлении для проверки таблиц."""
+    """Сохранить текст PDF для существующего индекса доказательств."""
     return [page.extract_text(extraction_mode="layout") or "" for page in PdfReader(BytesIO(content)).pages]
+
+
+def extract_pdf_financial_pages(content: bytes, pages: list[str]) -> list[str]:
+    """Восстановить строки основных форм с привязкой к положению колонок."""
+    result = [""] * len(pages)
+    if not any(map(_form_metrics, pages)):
+        return result
+    with pdfplumber.open(BytesIO(content)) as pdf:
+        for index, text in enumerate(pages):
+            metrics = _form_metrics(text)
+            if metrics:
+                layout = pdf.pages[index].extract_text(layout=True, x_density=5) or ""
+                result[index] = _positioned_financial_rows(layout, metrics)
+    return result
+
+
+def _positioned_financial_rows(layout: str, metrics: set[str]) -> str:
+    lines = [line.rstrip() for line in layout.splitlines() if line.strip()]
+    heading = lines[:20]
+    for index, line in enumerate(heading):
+        periods = [cell for cell in CELL.finditer(line)
+                   if re.fullmatch(r"(?:\d{1,2}\s+[а-яё]+\s+)?20\d{2}(?:\s*г(?:ода|\.))?", cell[0], re.I)]
+        if len(periods) == 2 and len({YEAR.search(cell[0])[0] for cell in periods}) == 2:
+            break
+    else:
+        return ""
+    years = [YEAR.search(cell[0])[0] for cell in periods]
+    anchors = [cell.end() for cell in periods]
+    tolerance = max(3, (anchors[1]-anchors[0]) * 0.4)
+    header = heading[:index+1]
+    date_line = next((dates for row in reversed(header[:-1]) if (dates := DATE_LABEL.findall(" ".join(row.split())))), [])
+    if len(date_line) == 1 and not metrics & STOCK_METRICS:
+        date_line *= len(years)
+    if len(date_line) == len(years):
+        header.append("    ".join(f"{date} {year}" for date, year in zip(date_line, years)))
+    header.append("    ".join(years))
+    for row in lines[index+1:]:
+        if re.match(r"\s*(?:примечания|примечание|утверждено)\b", row, re.I):
+            break
+        cells = list(CELL.finditer(row))
+        if len(cells) not in {3, 4} or METRICS.get(cells[0][0].casefold().replace("ё", "е")) not in metrics:
+            continue
+        if len(cells) == 4 and not (any("прим." in value.casefold() for value in header)
+                                     and re.fullmatch(r"\d{1,3}", cells[1][0])):
+            continue
+        values = cells[-2:]
+        if all(abs(cell.end()-anchor) <= tolerance for cell, anchor in zip(values, anchors)):
+            header.append("|".join((cells[0][0], *(cell[0] for cell in values))))
+    return "\n".join(header)
 
 
 @dataclass
@@ -97,7 +169,8 @@ def _period(context: str, year: int, stock: bool):
     return date(first_year, first_month+1, 1), end
 
 
-def extract_financials(document: EvidenceDocument, pages: list[str], instrument_id: str) -> ExtractedFinancials:
+def extract_financials(document: EvidenceDocument, pages: list[str], instrument_id: str, *,
+                       detection_pages: list[str] | None = None) -> ExtractedFinancials:
     """Поддержать явно размеченные рублёвые/валютные таблицы, сохраняя пробелы столбцов.
 
     Неоднозначные единицы, периоды, примечания и конфликтующие строки
@@ -107,7 +180,7 @@ def extract_financials(document: EvidenceDocument, pages: list[str], instrument_
     if document.kind != "report_content":
         result.quality.append("Материал не содержит подтверждённого содержания отчётности")
         return result
-    introduction = "\n".join(pages[:5]).casefold()
+    introduction = "\n".join((detection_pages if detection_pages is not None else pages)[:5]).casefold()
     standard = "IFRS" if "мсфо" in introduction or "international financial reporting standards" in introduction else "RAS" if "рсбу" in introduction else ""
     consolidated = False if "неконсолидирован" in introduction or "отдельная финансовая" in introduction else True if "консолидирован" in introduction else None
     if not standard or consolidated is None:
@@ -150,12 +223,12 @@ def extract_financials(document: EvidenceDocument, pages: list[str], instrument_
                     continue
                 start, end = map(date.isoformat, period)
                 key = (metric, start, end, currency)
-                chunk_id = sha256(f"{document.id}:{document.version}:page:{page_number}:{line}".encode()).hexdigest()
+                chunk_id = sha256(f"{document.id}:{document.version}:{PDF_LAYOUT_VERSION}:{page_number}:{line}".encode()).hexdigest()
                 chunk = EvidenceChunk(chunk_id, document.id, document.version, header+"\n"+line,
-                                      section="Финансовая отчётность", page=page_number)
+                                      section=PDF_FACT_SECTION, page=page_number)
                 if all(item.id != chunk.id for item in result.chunks):
                     result.chunks.append(chunk)
-                fact = FinancialFact(sha256(f"{document.id}:{instrument_id}:{key}".encode()).hexdigest(), instrument_id,
+                fact = FinancialFact(sha256(f"{document.id}:{instrument_id}:{PDF_LAYOUT_VERSION}:{key}".encode()).hexdigest(), instrument_id,
                                      metric, value*scale if value is not None else None, "money", currency, start, end,
                                      document.id, document.version, chunk.id, document.available_at, standard, consolidated)
                 if key in candidates and candidates[key].value != fact.value:

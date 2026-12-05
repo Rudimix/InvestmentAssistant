@@ -13,7 +13,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart, ExceptionTypeFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ErrorEvent, KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import ErrorEvent, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 from .analytics import candle_stats
 from .analysis_ui import register_analysis_handlers, start_period
@@ -21,10 +21,10 @@ from .investor_profile import register_profile_handlers
 from .advice_ui import advice_links, register_advice_handlers
 from .stock_ui import register_stock_handlers
 from .forecast_observation import refresh_forecast, observation_lines
-from .portfolio_formatting import plain_chunks
 from .connections import Connections, NotConnected, looks_like_token
 from .formatting import (format_accounts, format_journal, format_portfolio, format_review, format_reviews,
                          format_stats)
+from .message_formatting import answer_formatted, message_parts
 from .journal import JournalError, JournalService
 from .llm import InvestmentAgent, LlmError
 from .market import INTERVALS
@@ -175,7 +175,7 @@ async def cmd_accounts(message: Message, connections: Connections) -> None:
     except ToolError as exc:
         await message.answer(f"Не удалось получить счета: {exc}")
         return
-    await message.answer(format_accounts(accounts, connections.selected_account(message.chat.id)))
+    await answer_formatted(message, format_accounts(accounts, connections.selected_account(message.chat.id)))
 
 
 async def cmd_account(message: Message, command: CommandObject, connections: Connections,
@@ -254,7 +254,7 @@ async def cmd_stats(message: Message, command: CommandObject, connections: Conne
     if len(candles) < 2:
         await message.answer(f"Недостаточно свечей по {ticker}")
         return
-    await message.answer(format_stats(ticker, interval, candle_stats(candles), len(candles)))
+    await answer_formatted(message, format_stats(ticker, interval, candle_stats(candles), len(candles)))
 
 
 async def cmd_portfolio(message: Message, connections: Connections) -> None:
@@ -264,7 +264,7 @@ async def cmd_portfolio(message: Message, connections: Connections) -> None:
     except ToolError as exc:
         await message.answer(f"Не удалось получить портфель: {exc}")
         return
-    await message.answer(format_portfolio(portfolio))
+    await answer_formatted(message, "Портфель\n\n" + format_portfolio(portfolio))
 
 
 async def cmd_analysis(message: Message, connections: Connections, reports: PortfolioReportService,
@@ -363,14 +363,25 @@ async def cmd_journal(message: Message, connections: Connections) -> None:
         account = connections.selected_account(message.chat.id)
         entries = [(f"Основания гипотезы #{decision.id}", source["id"]) for decision in decisions
                    for source in connections.repo.hypothesis_sources(user.id, account, decision.id) if source["kind"] == "advice"]
-    parts = list(plain_chunks(format_journal(decisions), 3500))
+    parts = message_parts("Журнал гипотез\n\n" + format_journal(decisions))
+    markup = advice_links(message.chat.id, entries)
+    rows = list(markup.inline_keyboard) if markup else []
     if connections.is_connected(message.chat.id):
         for decision in decisions:
             for source in connections.repo.hypothesis_sources(user.id, account, decision.id):
                 if source["kind"] == "screening":
-                    parts.extend(plain_chunks(f"Основания гипотезы #{decision.id} · /stocks бумага {source['id']} {source['proof']['candidate']['entry']['ticker']}", 3500))
+                    from .stock_navigation import stock_button
+                    run = connections.repo.screening_run(user.id, account, source["id"])
+                    if run:
+                        screening = json.loads(run["payload"])["screening"]
+                        ticker = source["proof"]["candidate"]["entry"]["ticker"]
+                        candidate_index = next(index for index, candidate in enumerate(screening["candidates"])
+                                               if candidate["entry"]["ticker"] == ticker)
+                        rows.append([stock_button(message.chat.id, run["id"], "c", candidate_index,
+                                                  f"Основания гипотезы #{decision.id} · {ticker}")])
     for index, text in enumerate(parts):
-        await message.answer(text, reply_markup=advice_links(message.chat.id, entries) if index == len(parts)-1 else None)
+        await message.answer(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+                             if rows and index == len(parts)-1 else None)
 
 
 async def cmd_review(message: Message, connections: Connections, reports: PortfolioReportService | None = None) -> None:
@@ -381,7 +392,7 @@ async def cmd_review(message: Message, connections: Connections, reports: Portfo
     except ToolError as exc:
         await message.answer(f"Не удалось получить цены: {exc}")
         return
-    await message.answer(format_reviews(reviews))
+    await answer_formatted(message, "Проверка гипотез\n\n" + format_reviews(reviews))
     if reports:
         account = connections.selected_account(message.chat.id)
         forecast_ids = set()

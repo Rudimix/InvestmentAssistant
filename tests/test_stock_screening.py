@@ -1,6 +1,7 @@
 """Подбор через общую очередь, личные ограничения, повторы и изоляция."""
 
 from contextlib import asynccontextmanager
+from copy import deepcopy
 import asyncio
 from dataclasses import replace
 from datetime import timedelta
@@ -17,10 +18,12 @@ from aiogram.methods import SendMessage
 from investment_journal.connections import Connections
 from investment_journal.storage import JournalRepository
 from investment_journal.mcp_client import ToolError
-from investment_journal.models import Account, PortfolioSnapshot, SnapshotPosition
+from investment_journal.models import Account, EventBatch, EvidenceDocument, PortfolioSnapshot, SnapshotPosition
+from investment_journal.evidence_ingestion import ingest_document
+from investment_journal.evidence_search import index_document
 from investment_journal.portfolio_reports import PortfolioReportService
-from investment_journal.stock_screening import StockScreeningService, candidate_suitability
-from investment_journal.stock_formatting import candidate_lines
+from investment_journal.stock_screening import StockScreeningService, candidate_suitability, screening_with_sources
+from investment_journal.stock_formatting import candidate_lines, screening_parts, source_lines
 from investment_journal.stock_universe import StockUniverseService
 from test_analysis_models import NOW, profile
 from test_stock_universe import UniverseMarket
@@ -63,6 +66,71 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("RSI 14", fundamental)
         self.assertIn("RSI 14", technical)
         self.assertNotIn("Подтверждённый показатель", technical)
+
+    async def test_failed_extraction_keeps_document_links_and_compacts_messages(self):
+        url = "https://example.com/annual-report.pdf"
+        document = EvidenceDocument("report", "version", "Эмитент", url, "Годовая отчётность", "Нераспознанная таблица",
+                                    NOW, instrument_ids=["SBER_TQBR"], kind="report_content")
+        ingest_document(self.repo, document)
+        warnings = [f"Отчёт · Страница {index} · период показателя cash не подтверждён" for index in range(1, 40)]
+        self.service.evidence = SimpleNamespace(collect=AsyncMock(return_value=EventBatch(quality=warnings)))
+        original_call = self.market.report_call
+
+        async def report_call(name, arguments):
+            if name == "invest_get_asset_fundamentals":
+                return {"fundamentals": []}
+            return await original_call(name, arguments)
+
+        self.market.report_call = report_call
+        result = await self.service.prepare(self.user.id, self.market, "combined", None)
+        self.assertIn(url, [link["url"] for link in result["source_links"]])
+        self.assertFalse(result["candidates"][0]["fundamental"]["metrics"])
+        self.assertIn(warnings[0], result["quality"])
+        universe = self.repo.get_universe(self.user.id, result["account_id"], result["universe_id"])
+        rendered = "\n".join(screening_parts(result, universe))
+        self.assertEqual(rendered.count(url), 1)
+        self.assertNotIn("Страница 39", rendered)
+        self.assertNotIn("показателя cash", rendered)
+        self.assertNotIn("Версия дневной истории", rendered)
+        self.assertIn("Финансовые показатели подтверждены частично", rendered)
+        legacy = deepcopy(result)
+        legacy.pop("source_links")
+        for candidate in legacy["candidates"]:
+            candidate.pop("source_links")
+        ingest_document(self.repo, replace(document, id="future", url="https://example.com/future.pdf", retrieved_at=NOW+timedelta(days=1)))
+        restored = screening_with_sources(self.repo, legacy)
+        self.assertIn(url, [link["url"] for link in restored["source_links"]])
+        self.assertNotIn("https://example.com/future.pdf", [link["url"] for link in restored["source_links"]])
+        self.assertIn(url, "\n".join(candidate_lines(restored["candidates"][0], "combined")))
+        self.assertNotIn("source_links", legacy)
+
+    def test_missing_source_url_is_reported_and_unsafe_links_are_omitted(self):
+        lines = source_lines([{"title": "Документ", "url": ""}, {"url": "javascript:alert(1)"}, {"url": "http://[invalid"}])
+        self.assertIn("Для части материалов исходная ссылка отсутствует", lines)
+        self.assertNotIn("javascript:", "\n".join(lines))
+
+    async def test_screening_retains_source_fragment_for_calculated_profit_growth(self):
+        page = ("Консолидированная отчетность МСФО\nЗа год, закончившийся 31 декабря 2025 года\n"
+                "в миллионах рублей    2025    2024\nЧистая прибыль    100    80")
+        document = EvidenceDocument("report", "version", "Эмитент", "https://example.com/report.pdf",
+                                    "Отчётность", page, NOW, instrument_ids=["SBER"], kind="report_content")
+        index_document(self.repo, document, [page])
+        original_call = self.market.report_call
+
+        async def report_call(name, arguments):
+            if name == "invest_get_asset_fundamentals":
+                return {"fundamentals": []}
+            return await original_call(name, arguments)
+
+        self.market.report_call = report_call
+        result = await self.service.prepare(self.user.id, self.market, "combined", None)
+        candidate = result["candidates"][0]
+        self.assertIn("net_profit_growth", candidate["fundamental"]["metrics"])
+        self.assertTrue(candidate["evidence"])
+        for item in candidate["evidence"]:
+            self.assertEqual(item["url"], document.url)
+            self.assertEqual(item["page"], 1)
+            self.assertIn("Чистая прибыль", item["text"])
 
     async def test_profile_concentration_cash_horizon_and_partial_currency(self):
         entry = technical_fixtures.TechnicalTests().entry()

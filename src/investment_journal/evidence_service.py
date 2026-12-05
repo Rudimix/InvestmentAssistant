@@ -11,6 +11,7 @@ import re
 from .evidence_search import index_document, normalized_tokens
 from .evidence_ingestion import ingest_document
 from .evidence_sources import EvidenceHttpClient, source_registry
+from .financial_extraction import PDF_LAYOUT_VERSION
 from .market_evidence import evidence_events, ingest_market_events
 from .mcp_client import ToolError
 from .models import EvidenceDocument, data_json, timestamp
@@ -88,6 +89,7 @@ class EvidenceService:
             if cached and cached["retry_at"] and timestamp(cached["retry_at"]) > now:
                 return cached
             if (cached and cached["status"] == "complete" and cached["last_success_at"]
+                    and (source.format != "pdf" or cached["payload"].get("pdf_layout") == PDF_LAYOUT_VERSION)
                     and now-timestamp(cached["last_success_at"]) < timedelta(seconds=source.refresh_seconds)):
                 return cached
             for attempt in range(2):
@@ -99,6 +101,8 @@ class EvidenceService:
             if result.complete:
                 documents = [asdict(replace(doc, retrieved_at=now)) for doc in result.documents]
                 payload = {"documents": documents, "pages": result.pages, "quality": result.quality}
+                if source.format == "pdf":
+                    payload.update(pdf_layout=PDF_LAYOUT_VERSION, financial_pages=result.financial_pages)
                 self.repo.save_source_refresh(key, "complete", json.loads(data_json(payload)), now)
             else:
                 failures = (cached["failures"] if cached else 0)+1
@@ -131,6 +135,9 @@ class EvidenceService:
             for raw_document in payload.get("documents", []):
                 document = EvidenceDocument.from_dict(raw_document)
                 pages = payload.get("pages", {}).get(document.id)
+                financial_pages = None
+                if source.format == "pdf":
+                    financial_pages = payload.get("financial_pages", {}).get(document.id, [])
                 original = document
                 document = issuers.bind(original)
                 added = set(document.instrument_ids)-set(original.instrument_ids)
@@ -140,7 +147,8 @@ class EvidenceService:
                 try:
                     if added and original.instrument_ids:
                         ingest_document(self.repo, original)
-                    _, extracted_quality = index_document(self.repo, document, pages, binding_confirmed_at=binding_at)
+                    _, extracted_quality = index_document(self.repo, document, pages, binding_confirmed_at=binding_at,
+                                                          financial_pages=financial_pages)
                     quality.extend(f"{source.name} · {reason}" for reason in extracted_quality)
                 except (ValueError, TypeError, KeyError):
                     sources[source.id] = "partial"

@@ -16,6 +16,7 @@ dependencies = [
     "cryptography>=42",
     "tzdata",
     "pypdf>=7,<8",
+    "pdfplumber>=0.11,<0.12",
     "scikit-learn>=1.6,<2",
 ]
 

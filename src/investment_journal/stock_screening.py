@@ -17,6 +17,26 @@ from .growth_forecast import ForecastService
 MODES = {"fundamental", "technical", "combined"}
 
 
+def screening_with_sources(repo, screening):
+    """Восстановить ссылки старой подборки на дату её оценки для просмотра."""
+    if "source_links" in screening or screening["mode"] == "technical":
+        return screening
+    candidates, links = [], {}
+    for candidate in screening["candidates"]:
+        entry = candidate["entry"]
+        identifiers = set(entry.get("inputs", {}).get("issuer_financial_ids", []))
+        identifiers.update(filter(None, (entry["instrument_id"], entry["ticker"], entry["asset_id"],
+                                         f"{entry['ticker']}_{entry['class_code']}")))
+        documents = repo.available_documents(sorted(identifiers), timestamp(screening["as_of"]))
+        sources = [{"title": doc.title, "url": doc.url, "source": doc.source}
+                   for doc in documents if doc.kind == "report_content"]
+        sources.extend(candidate.get("evidence", []))
+        for source in sources:
+            links[source.get("url") or source.get("title") or source["source"]] = source
+        candidates.append({**candidate, "source_links": sources})
+    return {**screening, "candidates": candidates, "source_links": list(links.values())}
+
+
 def candidate_suitability(entry, technical, snapshot, profile):
     """Проверить один лот по текущим оценкам без автоматического выбора сделки.
 
@@ -104,10 +124,19 @@ class StockScreeningService:
         if snapshot.account_id != universe.account_id:
             raise ValueError("Счёт изменился при подготовке подборки")
         fundamentals, technicals, proofs, source_facts = [], [], [], []
+        source_links = {}
+        candidate_sources = {}
         for entry in entries:
             financial_ids = {identifier for item in universe.entries if entry.issuer_id and item.issuer_id == entry.issuer_id
                              for identifier in (item.instrument_id, item.ticker, item.asset_id, f"{item.ticker}_{item.class_code}")}
             entry.inputs["issuer_financial_ids"] = sorted(financial_ids)
+            identifiers = {entry.instrument_id, entry.asset_id, entry.ticker, f"{entry.ticker}_{entry.class_code}", *financial_ids} - {""}
+            documents = self.repo.available_documents(sorted(identifiers), as_of) if mode != "technical" else []
+            links = [{"title": document.title, "url": document.url, "source": document.source}
+                     for document in documents if document.kind == "report_content"]
+            candidate_sources[entry.instrument_id] = links
+            for link in links:
+                source_links[link["url"] or link["title"]] = link
             facts = {}
             if mode != "technical":
                 for identifier in {entry.instrument_id, entry.asset_id, entry.ticker, f"{entry.ticker}_{entry.class_code}", *financial_ids}:
@@ -124,7 +153,7 @@ class StockScreeningService:
                 chunk = self.repo.get_evidence_chunk(fact.chunk_id)
                 if document and chunk:
                     evidence.append({"fact": fact, "url": document.url, "source": document.source,
-                                     "document_version": document.version, "page": chunk.page, "text": chunk.text})
+                                     "document_version": document.version, "page": chunk.page, "text": chunk.content})
             proofs.append(evidence)
             source_facts.append(list(facts.values()))
             technicals.append(technical_analysis(entry, as_of))
@@ -136,6 +165,7 @@ class StockScreeningService:
             score = {"fundamental": fundamental.score, "technical": technical.score, "combined": combined["score"]}[mode]
             candidates.append({"entry": replace(entry, series=[]), "fundamental": fundamental, "technical": technical,
                 "combined": combined, "score": score, "evidence": evidence,
+                "source_links": candidate_sources[entry.instrument_id],
                 "forecast": forecasts.forecast(user_id, universe.account_id, entry, fundamental, technical, mode, as_of, facts),
                 "suitability": candidate_suitability(entry, technical, snapshot, profile)})
         priority = {"conditional": 0, "unknown": 1, "restricted": 2}
@@ -144,6 +174,7 @@ class StockScreeningService:
         result = {"user_id": user_id, "account_id": universe.account_id, "as_of": as_of, "universe_id": universe.id,
             "mode": mode, "profile_revision": profile.revision if profile else None, "candidates": candidates,
             "quality": list(dict.fromkeys(quality)), "methodology": "sector-percentiles-v1",
+            "source_links": list(source_links.values()),
             "snapshot": asdict(snapshot), "capitalizations": capitals,
             "manifest": {"universe": universe.id, "profile_revision": profile.revision if profile else None,
                          "fundamental_methodology": "confirmed-fundamentals-v1", "technical_methodology": "sector-percentiles-v1"}}

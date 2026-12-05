@@ -7,6 +7,7 @@ import unittest
 
 import _support  # noqa: F401
 from investment_journal.evidence_search import document_chunks, index_document, search_evidence
+from investment_journal.financial_extraction import LEGACY_FACT_SECTION
 from investment_journal.models import EvidenceDocument
 from investment_journal.storage import JournalRepository
 from test_analysis_models import NOW
@@ -59,6 +60,11 @@ class EvidenceSearchTests(unittest.TestCase):
         facts = self.repo.get_financial_facts("SBER", as_of=NOW)
         self.assertEqual({fact.value for fact in facts}, {Decimal(100000000), Decimal(90000000)})
         self.assertTrue(all(fact.document_version == stored.version for fact in facts))
+        chunk = self.repo.get_evidence_chunk(facts[0].chunk_id)
+        legacy = replace(chunk, id="legacy-chunk", section=LEGACY_FACT_SECTION)
+        self.repo.save_evidence_chunk(legacy, "финансовые показатели")
+        self.repo.save_financial_fact(replace(facts[0], id="legacy-fact", chunk_id=legacy.id, value=Decimal(1)))
+        self.assertIsNotNone(self.repo.get_evidence_chunk(legacy.id))
         index_document(self.repo, document, [page])
         self.assertEqual(len(self.repo.get_financial_facts("SBER", as_of=NOW)), 2)
 

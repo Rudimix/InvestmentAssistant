@@ -59,24 +59,27 @@ def document_chunks(document: EvidenceDocument, pages: list[str] | None = None, 
     return chunks
 
 
-def index_document(repo, document: EvidenceDocument, pages: list[str] | None = None, binding_confirmed_at=None) -> tuple[EvidenceDocument, list[str]]:
+def index_document(repo, document: EvidenceDocument, pages: list[str] | None = None,
+                   binding_confirmed_at=None, *, financial_pages: list[str] | None = None) -> tuple[EvidenceDocument, list[str]]:
     """Сохранить каноническую версию, индекс и факты с исходными фрагментами."""
     instrument_ids = document.instrument_ids
     document = ingest_document(repo, document, binding_confirmed_at)
-    return document, index_stored_document(repo, document, pages, instrument_ids)
+    return document, index_stored_document(repo, document, pages, instrument_ids, financial_pages=financial_pages)
 
 
 def index_stored_document(repo, document: EvidenceDocument, pages: list[str] | None = None,
-                           instrument_ids: list[str] | None = None) -> list[str]:
+                           instrument_ids: list[str] | None = None, *, financial_pages: list[str] | None = None) -> list[str]:
     """Построить производный индекс для уже сохранённой версии материала."""
     if repo.get_document(document.id, document.version) != document:
         raise ValueError("Версия исходного документа не сохранена")
     quality = []
     for chunk in document_chunks(document, pages):
         repo.save_evidence_chunk(chunk, normalize_search_text(chunk.content))
-    if pages and document.kind == "report_content":
+    fact_pages = pages if financial_pages is None else financial_pages
+    if fact_pages and document.kind == "report_content":
         for instrument_id in sorted(set(document.instrument_ids) | set(instrument_ids or [])):
-            extracted = extract_financials(document, pages, instrument_id)
+            detection_pages = pages if financial_pages is not None else None
+            extracted = extract_financials(document, fact_pages, instrument_id, detection_pages=detection_pages)
             quality.extend(extracted.quality)
             for chunk in extracted.chunks:
                 repo.save_evidence_chunk(chunk, normalize_search_text(chunk.content))

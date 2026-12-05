@@ -8,6 +8,7 @@ from .models import EventBatch, PortfolioAnalysis, decimal_value
 from .portfolio_events import event_window
 from .profile_metrics import profile_assessment_lines
 from .advice_formatting import advice_lines
+from .message_formatting import message_parts
 
 METRIC_LABELS = {
     "total": "Стоимость портфеля", "cash": "Денежные позиции", "known_value": "Стоимость оценённой части",
@@ -76,7 +77,8 @@ def portfolio_report_parts(analysis: PortfolioAnalysis, events: EventBatch, expl
 
     def add(text: str):
         for chunk in plain_chunks(text, min(limit, 3300)):
-            segments.append((escape(chunk), text_units(chunk)))
+            markup = message_parts(chunk, limit=min(limit, 3300), title=False, headings={"Анализ портфеля"})[0]
+            segments.append((markup, text_units(chunk)))
 
     observed = analysis.snapshot.observed_at.strftime("%d.%m.%Y %H:%M UTC")
     add(f"Анализ портфеля\nДанные получены {observed}")

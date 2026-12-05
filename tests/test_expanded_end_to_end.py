@@ -117,6 +117,9 @@ class ExpandedEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 reports._prepare = AsyncMock(side_effect=AssertionError("saved report must be reused"))
                 finished = await reports.execute_run(repo.get_run(users[0].id, pending["id"]), send)
                 self.assertEqual(finished["state"], "delivered")
+                buttons = send.await_args.kwargs["reply_markup"].inline_keyboard
+                self.assertTrue(any(button.text.startswith("Подробнее") for row in buttons for button in row))
+                self.assertTrue(any(button.text == "История" for row in buttons for button in row))
                 self.assertEqual(finished["manifest"], prepared["manifest"])
                 self.assertEqual(repo.get_parts(users[0].id, pending["id"])[0]["message_id"], parts[0]["message_id"])
                 reports._prepare.assert_not_awaited()

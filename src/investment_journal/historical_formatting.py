@@ -3,7 +3,8 @@
 from html import escape
 
 from .formatting import money
-from .portfolio_formatting import METRIC_LABELS, plain_chunks
+from .portfolio_formatting import METRIC_LABELS
+from .message_formatting import message_parts
 from .profile_metrics import profile_assessment_lines
 from .advice_formatting import advice_lines
 
@@ -50,5 +51,5 @@ def historical_report_parts(analysis, report_id: str, limit: int = 3500, profile
             lines.append(f"{source['name']} · последнее получение {source['last_success_at'] or 'недоступно'} · {source['status']}")
         lines.extend(events.quality)
     header = f"Отчёт {report_id[:8]} · счёт {analysis.end_state.account_id}"
-    chunks = list(plain_chunks("\n".join(lines), limit-len(header.encode("utf-16-le"))//2-40))
-    return [f"{escape(header)} · {i}/{len(chunks)}\n\n{escape(chunk)}" for i, chunk in enumerate(chunks, 1)]
+    chunks = message_parts("\n".join(lines), limit-len(header.encode("utf-16-le"))//2-40)
+    return [f"<i>{escape(header)} · {i}/{len(chunks)}</i>\n\n{chunk}" for i, chunk in enumerate(chunks, 1)]

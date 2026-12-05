@@ -7,12 +7,15 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import logging
 import json
+import traceback
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from hashlib import sha256
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import LinkPreviewOptions
+import httpx
 
 from .connections import Connections, NotConnected
 from .llm import ChatCompletionsClient, portfolio_explanation
@@ -31,6 +34,27 @@ from .stock_formatting import screening_parts
 
 Sender = Callable[..., Awaitable[Any]]
 logger = logging.getLogger(__name__)
+
+
+def failure_details(error: BaseException, seen: set[int] | None = None) -> str:
+    """Типы и места ошибок без содержимого запросов и персональных данных."""
+    seen = set() if seen is None else seen
+    if id(error) in seen:
+        return type(error).__name__ + " (cycle)"
+    seen.add(id(error))
+    frames = traceback.extract_tb(error.__traceback__)
+    locations = " -> ".join(f"{Path(frame.filename).name}:{frame.lineno} ({frame.name})"
+                            for frame in frames)
+    details = type(error).__name__ + (" at " + locations if locations else "")
+    if isinstance(error, httpx.HTTPStatusError):
+        details += f" HTTP {error.response.status_code}"
+    if isinstance(error, ToolError) and error.status is not None:
+        details += f" HTTP {error.status}"
+    if isinstance(error, BaseExceptionGroup):
+        return details + " [" + " | ".join(failure_details(child, seen) for child in error.exceptions) + "]"
+    if error.__cause__ is not None:
+        return details + " caused by " + failure_details(error.__cause__, seen)
+    return details
 
 
 class PortfolioReportService:
@@ -224,11 +248,18 @@ class PortfolioReportService:
         options = {}
         if last:
             from .advice_ui import advice_links
+            from .stock_navigation import stock_buttons
             current = self.repo.get_run(user_id, run_id)
-            proposals = json.loads(current["payload"]).get("advice", {}).get("result", {}).get("proposals", [])
+            payload = json.loads(current["payload"])
+            proposals = payload.get("advice", {}).get("result", {}).get("proposals", [])
             if proposals:
                 options["reply_markup"] = advice_links(chat_id, [(f"Основания предложения {index}", proposal["id"])
                                                                  for index, proposal in enumerate(proposals, 1)])
+            if payload.get("screening"):
+                markup = stock_buttons(chat_id, run_id, payload["screening"])
+                if options.get("reply_markup"):
+                    markup.inline_keyboard.extend(options["reply_markup"].inline_keyboard)
+                options["reply_markup"] = markup
         self.repo.set_part_state(user_id, run_id, owner, part["number"], "sending", self.clock())
         try:
             message = await send(chat_id=chat_id, text=part["text"], parse_mode="HTML",
@@ -261,6 +292,8 @@ class PortfolioReportService:
             delay = 30 if current["attempts"] == 1 else 120
             if isinstance(error, TelegramRetryAfter):
                 delay = max(delay, error.retry_after)
+            if isinstance(error, ToolError) and error.retry_after is not None:
+                delay = max(delay, error.retry_after)
             retry_at = self.clock()+timedelta(seconds=delay)
         reason = "Ошибка подготовки или доставки отчёта"
         if authorization:
@@ -270,7 +303,7 @@ class PortfolioReportService:
         self.repo.fail_run(user_id, run_id, owner, self.clock(), reason, retry_at=retry_at)
         if authorization or blocked:
             self.repo.pause_schedule(user_id, reason)
-        logger.warning("Report %s failed (%s)", run_id, type(error).__name__)
+        logger.warning("Report %s failed (%s)", run_id, failure_details(error))
         return reason+". Откройте /connect, затем возобновите /schedule." if authorization else None
 
     async def execute_run(self, run: dict, send: Sender) -> dict:

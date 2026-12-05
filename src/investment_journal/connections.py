@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from .config import McpSettings
 from .journal import JournalService
 from .market import NO_ACCOUNTS, MarketDataService
-from .mcp_client import McpToolClient, ToolClient, ToolError
+from .mcp_client import McpToolClient, McpRequestPacer, ToolClient, ToolError
 from .models import Account, User
 from .storage import JournalRepository
 
@@ -72,6 +72,7 @@ class Connections:
         self._cipher = cipher
         self._settings = settings
         self._opener = opener
+        self._pacer = McpRequestPacer()
         #: Тикер → instrumentId: справочник общий для всех, кэшируем его один раз.
         self._instrument_ids: dict[str, str] = {}
 
@@ -82,7 +83,10 @@ class Connections:
         return self.repo.get_credentials(self.user(chat_id).id) is not None
 
     def _open(self, token: str) -> AbstractAsyncContextManager[ToolClient]:
-        return self._opener(replace(self._settings, headers={"Authorization": f"Bearer {token}"}))
+        settings = replace(self._settings, headers={"Authorization": f"Bearer {token}"})
+        if self._opener is McpToolClient:
+            return McpToolClient(settings, self._pacer)
+        return self._opener(settings)
 
     async def connect(self, chat_id: int, token: str) -> list[Account]:
         """Проверить токен на сервере и сохранить его; выбранным становится первый счёт."""

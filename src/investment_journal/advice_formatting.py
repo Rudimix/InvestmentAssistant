@@ -20,14 +20,17 @@ def advice_lines(bundle: dict) -> list[str]:
             unit = scenario.units[key]
             text = f"{decimal_value(value):.2f}%" if unit == "%" else money(decimal_value(value), unit)
             lines.append(f"{EFFECT_LABELS.get(key, key)} — {text}")
-        lines.extend(scenario.conditions)
+        lines.extend("• " + condition for condition in scenario.conditions)
     result = bundle.get("result", {})
     if not result.get("available"):
         lines.append(result.get("reason", "AI-предложения недоступны"))
         return lines
     evidence = {item["id"]: item for item in bundle.get("context", {}).get("evidence", [])}
     for index, item in enumerate(result.get("proposals", []), 1):
-        lines.extend([f"Предложение с учётом профиля · {index}", item["text"], "Риски", *item["risks"], "Условия пересмотра", *item["reconsider_when"]])
+        lines.extend(["", f"Предложение с учётом профиля · {index}", item["text"], "", "Риски"])
+        lines.extend("• " + risk for risk in item["risks"])
+        lines.extend(["", "Условия пересмотра"])
+        lines.extend("• " + condition for condition in item["reconsider_when"])
         for key in item["evidence_ids"]:
             source = evidence[key]
             page = f" · страница {source['page']}" if source.get("page") else ""

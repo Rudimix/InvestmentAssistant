@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -121,11 +122,16 @@ def parse_json_reply(content: str):
 
 
 class ChatCompletionsClient:
-    """Минимальный клиент ``POST {base_url}/chat/completions``."""
+    """Клиент базового API или полного URL метода Chat Completions."""
 
     def __init__(self, settings: LlmSettings, http: httpx.AsyncClient | None = None):
         self._settings = settings
         self._http = http or httpx.AsyncClient(timeout=httpx.Timeout(60, read=settings.timeout_seconds))
+        url = urlsplit(settings.base_url)
+        path = url.path.rstrip("/")
+        if not path.endswith("/chat/completions"):
+            path += "/chat/completions"
+        self._endpoint = url._replace(path=path, fragment="").geturl()
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {self._settings.api_key}"} if self._settings.api_key else {}
@@ -133,9 +139,7 @@ class ChatCompletionsClient:
         if tools:
             payload["tools"] = tools
         try:
-            response = await self._http.post(
-                self._settings.base_url.rstrip("/") + "/chat/completions", json=payload, headers=headers
-            )
+            response = await self._http.post(self._endpoint, json=payload, headers=headers)
         except httpx.HTTPError as exc:
             raise LlmError("LLM недоступна") from exc
         if response.status_code >= 400:

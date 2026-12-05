@@ -21,11 +21,12 @@ from investment_journal.portfolio_reports import PortfolioReportService
 from investment_journal.report_scheduling import IntervalRule
 from test_dispatcher import update
 from test_portfolio_market import NOW
-from test_portfolio_reports import report_tools
+from test_portfolio_reports import report_tools, VisibleHtml
 from test_analysis_models import profile
 from investment_journal.models import GrowthForecast, data_json
 from investment_journal.forecast_training import months_later
 from decimal import Decimal
+from types import SimpleNamespace
 
 
 class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
@@ -108,9 +109,10 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         record = json.loads(run["payload"])["screening"]
         self.assertTrue(any("Заполните /profile" in item.text for item in self.sent))
         await self.send("/stocks бумага "+record["id"]+" FOREIGN")
-        self.assertIn("RUS", self.sent[-1].text)
+        self.assertIn("России", self.sent[-1].text)
         await self.send("/stocks история")
-        self.assertIn(run["id"], self.sent[-1].text)
+        self.assertNotIn(run["id"], self.sent[-1].text)
+        self.assertTrue(self.sent[-1].reply_markup.inline_keyboard)
         await self.send("/stocks открыть "+run["id"], 8)
         self.assertIn("недоступна", self.sent[-1].text)
         from investment_journal.journal import JournalService
@@ -155,6 +157,126 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/stocks", 9)
         self.assertIn("/connect", self.sent[-1].text)
 
+    async def prepare_stock_buttons(self, count=1):
+        from investment_journal.stock_screening import StockScreeningService
+        from investment_journal.stock_universe import StockUniverseService
+        from test_stock_screening import ScreeningMarket
+        market = ScreeningMarket()
+
+        @asynccontextmanager
+        async def session(chat_id):
+            yield market
+
+        self.connections.market = session
+        service = StockScreeningService(self.connections.repo, lambda: NOW,
+            universe=StockUniverseService(self.connections.repo, lambda: NOW, call_interval=0))
+        original = service.prepare
+
+        async def prepare(*args):
+            record = await original(*args)
+            if count > 1:
+                record = deepcopy(record)
+                record["id"] = "paged-screening"
+                first = record["candidates"][0]
+                record["candidates"] = []
+                for index in range(count):
+                    candidate = deepcopy(first)
+                    candidate["entry"]["ticker"] = f"TEST{index}"
+                    record["candidates"].append(candidate)
+                self.connections.repo.save_screening(record["user_id"], record["account_id"], record)
+            return record
+
+        service.prepare = prepare
+        self.dp["reports"].screening = service
+        await self.send("/stocks technical")
+        return self.connections.repo.last_run(self.connections.user(7).id)
+
+    async def test_stock_buttons_pagination_card_and_access_checks(self):
+        run = await self.prepare_stock_buttons(count=12)
+        text = "\n".join(method.text for method in self.sent)
+        self.assertNotIn("Версия дневной истории", text)
+        self.assertNotIn("countryOfRisk", text)
+        self.assertNotIn(run["id"], text)
+        self.assertNotIn("/stocks бумага", text)
+        for method in self.sent:
+            for row in getattr(method.reply_markup, "inline_keyboard", []):
+                for button in row:
+                    self.assertLessEqual(len(button.callback_data.encode()), 64)
+        await self.click("Далее")
+        self.assertTrue(any("TEST10" in method.text for method in self.sent[-3:]))
+        await self.click("Подробнее · TEST10")
+        self.button("Записать гипотезу")
+        method, button = self.button("Записать гипотезу")
+        size = len(self.sent)
+        await self.click("Записать гипотезу", actor_id=8)
+        self.assertEqual(len(self.sent), size)
+        await self.click("Записать гипотезу", data=button.callback_data.rsplit(":", 1)[0] + ":999")
+        self.assertEqual(len(self.sent), size)
+        user = self.connections.user(7)
+        self.connections.repo.set_account(user.id, "another-account")
+        await self.click("Записать гипотезу")
+        self.assertEqual(len(self.sent), size)
+        self.connections.repo.set_account(user.id, "2000000001")
+        await self.click("Записать гипотезу")
+        self.assertIn("TEST10", self.sent[-1].text)
+        await self.click("История")
+        self.assertEqual(self.sent[-1].text, "Сохранённые подборки")
+        label = self.sent[-1].reply_markup.inline_keyboard[0][0].text
+        await self.click(label)
+        self.button("Подробнее · TEST0")
+
+    async def test_old_stock_history_is_rerendered_and_saved_parts_preserved(self):
+        run = await self.prepare_stock_buttons()
+        repo = self.connections.repo
+        user = self.connections.user(7)
+        old_parts = repo.get_parts(user.id, run["id"])
+        # Старый сохранённый текст может содержать команды и технические ID.
+        repo._db.execute("UPDATE report_parts SET text=? WHERE run_id=?", ("legacy hash /stocks commands", run["id"]))
+        repo._db.commit()
+        await self.send("/stocks открыть " + run["id"])
+        self.assertNotIn("legacy hash", self.sent[-1].text)
+        self.assertNotIn("/stocks", self.sent[-1].text)
+        self.button("Подробнее · SBER")
+        self.assertTrue(all(part["text"] == "legacy hash /stocks commands" for part in repo.get_parts(user.id, run["id"])))
+        self.assertEqual([part["state"] for part in repo.get_parts(user.id, run["id"])], [part["state"] for part in old_parts])
+
+    async def test_stock_forecast_button_and_journal_backlink(self):
+        run = await self.prepare_stock_buttons()
+        repo = self.connections.repo
+        user = self.connections.user(7)
+        forecast = GrowthForecast("button-forecast", "SBER_TQBR", NOW, months_later(NOW, 12), "test-model", "rub",
+                                  Decimal(100), Decimal(120), Decimal(90), Decimal(150))
+        repo.save_forecast_model("test-model", NOW, NOW, {})
+        repo.save_forecast(user.id, "2000000001", forecast)
+        record = json.loads(run["payload"])["screening"]
+        record["id"] = "button-forecast-screening"
+        record["candidates"][0]["forecast"] = {"available": True, "forecast": json.loads(data_json(forecast)),
+            "model_card": {"feature_set": "technical-v1", "trained_until": NOW.isoformat(),
+                           "validation": {"count": 2, "mae_log": 0.1, "persistence_mae_log": 0.2, "bias_log": 0}}}
+        repo.save_screening(user.id, "2000000001", record)
+        self.dp["reports"].screening.prepare = AsyncMock(return_value=record)
+        await self.send("/stocks technical")
+        await self.click("Подробнее · SBER")
+        await self.click("Проверить прогноз")
+        self.assertIn("горизонт ещё не завершён", self.sent[-1].text)
+        await self.click("Записать гипотезу")
+        from investment_journal.journal import JournalService
+        market = SimpleNamespace(last_price=AsyncMock(return_value=100.0), account_id=AsyncMock(return_value="2000000001"))
+
+        @asynccontextmanager
+        async def journal(chat_id):
+            yield JournalService(repo, market)
+
+        self.connections.journal = journal
+        await self.send("buy")
+        await self.send("Проверяемая гипотеза по прогнозу")
+        await self.send("/journal")
+        self.assertNotIn("/stocks", self.sent[-1].text)
+        self.assertNotIn(record["id"], self.sent[-1].text)
+        decision = repo.list_decisions(user.id)[0]
+        await self.click(f"Основания гипотезы #{decision.id} · SBER")
+        self.assertIn("SBER", self.sent[-1].text)
+
     async def test_historical_period_dialog_before_first_snapshot_and_cancel(self):
         user = self.connections.user(7)
         await self.send("/analysis период")
@@ -189,7 +311,10 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/profile")
         for text in ("Доход к пенсии", "36 мес", "средний", "20%", "10 000 RUB", "25%", "40%"):
             await self.send(text)
-        self.assertIn("Минимум денег — 10000 RUB", self.sent[-1].text)
+        visible = VisibleHtml()
+        visible.feed(self.sent[-1].text)
+        self.assertIn("Минимум денег — 10000 RUB", visible.text)
+        self.assertEqual(self.sent[-1].parse_mode, "HTML")
         self.assertIsNone(self.connections.repo.get_profile(user.id))
         await self.send("Сохранить профиль")
         self.assertEqual(self.connections.repo.get_profile(user.id).revision, 1)

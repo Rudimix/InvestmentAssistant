@@ -11,7 +11,7 @@ from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKey
 
 from .models import InvestorProfile, decimal_value
 from .connections import looks_like_token
-from .portfolio_formatting import plain_chunks
+from .message_formatting import message_parts
 
 QUESTIONS = (
     ("goal", "Опишите цель инвестирования."),
@@ -69,9 +69,9 @@ def profile_description(profile: InvestorProfile) -> str:
 
 
 async def send_profile_text(message, text, markup=None):
-    parts = list(plain_chunks(text, 3500))
+    parts = message_parts(text)
     for index, part in enumerate(parts):
-        await message.answer(part, reply_markup=markup if index == len(parts)-1 else None)
+        await message.answer(part, parse_mode="HTML", reply_markup=markup if index == len(parts)-1 else None)
 
 
 async def cmd_profile(message: Message, state: FSMContext, connections, reports):

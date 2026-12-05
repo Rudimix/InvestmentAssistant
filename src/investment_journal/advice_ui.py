@@ -11,7 +11,7 @@ from .advice_formatting import EFFECT_LABELS
 from .formatting import money
 from .investor_profile import profile_description
 from .models import decimal_value
-from .portfolio_formatting import plain_chunks
+from .message_formatting import message_parts
 
 
 def advice_links(chat_id: int, entries: list[tuple[str, str]]) -> InlineKeyboardMarkup | None:
@@ -24,7 +24,8 @@ async def show_advice(message: Message, connections, proposal):
     profile = connections.repo.get_profile(proposal.user_id, proposal.profile_revision)
     if profile:
         lines.append(profile_description(profile))
-    lines.extend(["Риски", *proposal.risks, "Условия пересмотра", *proposal.reconsider_when])
+    lines.extend(["Риски", *["• " + risk for risk in proposal.risks], "Условия пересмотра",
+                  *["• " + condition for condition in proposal.reconsider_when]])
     if proposal.report_id:
         run = connections.repo.get_run(proposal.user_id, proposal.report_id)
         context = json.loads(run["payload"])["advice"]["context"]
@@ -45,9 +46,9 @@ async def show_advice(message: Message, connections, proposal):
         lines.extend([document.title+page, document.source, document.url])
     markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Записать гипотезу",
                                     callback_data=f"advice:{message.chat.id}:idea:{proposal.id}")]])
-    parts = list(plain_chunks("\n\n".join(lines), 3500))
+    parts = message_parts("\n\n".join(lines))
     for index, text in enumerate(parts):
-        await message.answer(text, reply_markup=markup if index == len(parts)-1 else None)
+        await message.answer(text, parse_mode="HTML", reply_markup=markup if index == len(parts)-1 else None)
 
 
 async def cmd_advice(message: Message, command: CommandObject, connections):
@@ -67,7 +68,9 @@ async def cmd_advice(message: Message, command: CommandObject, connections):
         return
     for proposal in proposals:
         markup = advice_links(message.chat.id, [("Основания и риски", proposal.id)])
-        await message.answer(proposal.text+f"\nПрофиль · версия {proposal.profile_revision}", reply_markup=markup)
+        parts = message_parts(f"Предложение по портфелю\n\n{proposal.text}\n\nПрофиль · версия {proposal.profile_revision}")
+        for index, part in enumerate(parts):
+            await message.answer(part, parse_mode="HTML", reply_markup=markup if index == len(parts)-1 else None)
 
 
 async def advice_callback(query: CallbackQuery, state: FSMContext, connections):

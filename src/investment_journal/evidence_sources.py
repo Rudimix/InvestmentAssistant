@@ -12,10 +12,11 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 import httpx
+from pdfminer.pdfexceptions import PDFException
 from pypdf.errors import PyPdfError
 
 from .mcp_client import ssl_context
-from .financial_extraction import extract_pdf_pages
+from .financial_extraction import extract_pdf_financial_pages, extract_pdf_pages
 from .models import EvidenceDocument, timestamp
 
 
@@ -64,6 +65,7 @@ class SourceResult:
     quality: list[str] = field(default_factory=list)
     retry_at: datetime | None = None
     temporary: bool = False
+    financial_pages: dict[str, list[str]] = field(default_factory=dict)
 
 
 def publication_time(value: str | None) -> datetime | None:
@@ -186,6 +188,10 @@ class EvidenceHttpClient:
                     raise ValueError("PDF не содержит извлекаемого текста")
                 doc = _document(source, url, source.name, "\n\n".join(pages), at)
                 result.documents, result.pages[doc.id] = [doc], pages
+                try:
+                    result.financial_pages[doc.id] = await asyncio.to_thread(extract_pdf_financial_pages, content, pages)
+                except (PDFException, ValueError):
+                    result.quality.append(f"{source.name} · не удалось извлечь колонки финансовой отчётности")
             result.complete = True
         except (httpx.HTTPError, ValueError, TypeError, UnicodeError, OverflowError, ET.ParseError, PyPdfError) as exc:
             result.temporary = isinstance(exc, httpx.RequestError) or isinstance(exc, httpx.HTTPStatusError) and (

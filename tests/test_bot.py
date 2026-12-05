@@ -13,6 +13,7 @@ from _support import TEST_TOKEN, FakeToolClient, make_connections
 from investment_journal import bot
 from investment_journal.connections import NotConnected
 from investment_journal.llm import LlmError
+from test_portfolio_reports import VisibleHtml
 
 
 def message(text: str = "", chat_id: int = 7):
@@ -69,7 +70,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_stats(self):
         msg = message()
         await bot.cmd_stats(msg, command("SiZ6 1d 6"), self.connections)
-        self.assertIn("Тренд: восходящий", last_answer(msg))
+        visible = VisibleHtml()
+        visible.feed(last_answer(msg))
+        self.assertIn("Тренд: восходящий", visible.text)
+        self.assertEqual(msg.answer.await_args.kwargs["parse_mode"], "HTML")
 
     async def test_stats_validation(self):
         cases = {

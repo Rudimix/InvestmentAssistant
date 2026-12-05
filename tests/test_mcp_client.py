@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import certifi
 import httpx
@@ -15,7 +16,7 @@ import httpx
 import _support  # noqa: F401
 from investment_journal.config import McpSettings
 from investment_journal.mcp_client import (McpToolClient, ToolError, connection_error, parse_tool_result,
-                                           ssl_context)
+                                           ssl_context, McpRequestPacer, retry_delay)
 
 SERVER = Path(__file__).resolve().parent / "fake_tinvest_server.py"
 
@@ -94,6 +95,15 @@ class HttpSessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConnectionErrorTests(unittest.TestCase):
+    def test_http_status_classification_omits_request_secrets(self):
+        for status, temporary in ((429, True), (502, True), (400, False), (401, False)):
+            request = httpx.Request("POST", "https://example.com/mcp?secret=private")
+            error = httpx.HTTPStatusError("private", request=request, response=httpx.Response(status, request=request))
+            translated = connection_error(ExceptionGroup("private", [error]))
+            self.assertEqual(translated.status, status)
+            self.assertEqual(translated.temporary, temporary)
+            self.assertNotIn("private", str(translated))
+
     def test_rejected_token(self):
         request = httpx.Request("POST", "https://invest-public-api.tbank.ru/mcp")
         status = httpx.HTTPStatusError("401", request=request, response=httpx.Response(401, request=request))
@@ -122,6 +132,57 @@ class SslContextTests(unittest.TestCase):
 
 
 class SessionGuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_initialization_preserves_cleanup_error_without_self_cause(self):
+        class BrokenClient(McpToolClient):
+            async def _open_transport(self, stack):
+                async def fail():
+                    request = httpx.Request("POST", "https://example.com/mcp")
+                    error = httpx.HTTPStatusError("private", request=request, response=httpx.Response(429, request=request))
+                    raise ExceptionGroup("transport", [error])
+                stack.push_async_callback(fail)
+                raise OSError("initialization")
+
+        with self.assertRaises(ToolError) as caught:
+            async with BrokenClient(McpSettings()):
+                pass
+        self.assertEqual(caught.exception.status, 429)
+        self.assertIsNot(caught.exception.__cause__, caught.exception)
+
+    async def test_pacer_applies_spacing_and_server_cooldown_across_requests(self):
+        now = [100.0]
+
+        async def sleep(delay):
+            now[0] += delay
+
+        pacer = McpRequestPacer()
+        request = httpx.Request("POST", "https://example.com/mcp")
+        with patch("investment_journal.mcp_client.time.monotonic", side_effect=lambda: now[0]), patch(
+                "investment_journal.mcp_client.asyncio.sleep", side_effect=sleep):
+            await pacer.before_request(request)
+            await pacer.before_request(request)
+            self.assertEqual(now[0], 101)
+            await pacer.after_response(httpx.Response(429, headers={"Retry-After": "120"}))
+            await pacer.before_request(request)
+            self.assertEqual(now[0], 221)
+        for value in ("", "invalid", "nan", "inf"):
+            self.assertEqual(retry_delay(httpx.Response(429, headers={"Retry-After": value})), 60)
+        self.assertGreaterEqual(retry_delay(httpx.Response(429, headers={"Retry-After": "Tue, 17 Nov 2037 03:00:00 GMT"})), 1)
+
+    async def test_cleanup_translates_group_and_resets_session(self):
+        class BrokenStack:
+            async def aclose(self):
+                request = httpx.Request("POST", "https://example.com/mcp")
+                error = httpx.HTTPStatusError("failure", request=request, response=httpx.Response(429, request=request))
+                raise ExceptionGroup("transport", [error])
+
+        client = McpToolClient(McpSettings())
+        client._stack = BrokenStack()
+        with self.assertRaises(ToolError) as raised:
+            await client.__aexit__(None, None, None)
+        self.assertEqual(raised.exception.status, 429)
+        self.assertIsNone(client._stack)
+        self.assertIsNone(client._session)
+
     async def test_call_without_session_fails(self):
         with self.assertRaises(RuntimeError):
             await McpToolClient(McpSettings()).call("get_last_price", {"ticker": "SiZ6"})

@@ -16,7 +16,7 @@ from investment_journal.analytics import portfolio_structure
 from investment_journal.models import EventBatch, InstrumentEvent
 from investment_journal.portfolio_events import report_context
 from investment_journal.portfolio_formatting import portfolio_report_parts, text_units
-from investment_journal.portfolio_reports import PortfolioReportService
+from investment_journal.portfolio_reports import PortfolioReportService, failure_details
 from investment_journal.market import snapshot_from
 from test_portfolio_market import NOW, portfolio_response
 from test_portfolio_sources import SourceTools
@@ -52,6 +52,25 @@ class VisibleHtml(HTMLParser):
 
 
 class ReportFormattingTests(unittest.TestCase):
+    def test_failure_diagnostics_stop_at_cyclic_causes(self):
+        error = ValueError("private")
+        error.__cause__ = error
+        self.assertIn("cycle", failure_details(error))
+        other = TypeError("private")
+        error.__cause__ = other
+        other.__cause__ = error
+        self.assertIn("cycle", failure_details(error))
+
+    def test_nested_failure_diagnostics_show_location_without_secret_messages(self):
+        try:
+            raise ValueError(TEST_TOKEN)
+        except ValueError as error:
+            details = failure_details(ExceptionGroup("private group", [ExceptionGroup("nested", [error])]))
+        self.assertIn("ValueError", details)
+        self.assertIn("test_portfolio_reports.py:", details)
+        self.assertNotIn(TEST_TOKEN, details)
+        self.assertNotIn("private group", details)
+
     def test_unicode_safe_split_escaped_text_and_complete_source_link(self):
         analysis = portfolio_structure(snapshot_from(portfolio_response(), 1, "account", NOW))
         title = "<b>Source</b> & " + "😀"*2000

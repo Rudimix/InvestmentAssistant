@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .financial_extraction import LEGACY_FACT_SECTION
 from .models import (
     AdviceProposal, BrokerMetadataRecord, CorporateEvent, DailyObservation, Decision, DecisionDraft, EvidenceChunk, EvidenceDocument, FinancialFact,
     GrowthForecast, HistoricalState, InvestorProfile, PortfolioOperation, PortfolioSnapshot,
@@ -527,10 +528,12 @@ class JournalRepository:
         rows = self._db.execute(
             "SELECT f.payload FROM financial_facts f JOIN evidence_documents d "
             "ON d.id=json_extract(f.payload,'$.document_id') AND d.version=f.document_version "
+            "JOIN evidence_chunks c ON c.id=json_extract(f.payload,'$.chunk_id') "
             "WHERE f.instrument_id=? AND f.available_at<=? AND d.available_at<=? "
+            "AND COALESCE(json_extract(c.payload,'$.section'),'')<>? "
             "AND d.version=(SELECT v.version FROM evidence_documents v WHERE v.id=d.id AND v.available_at<=? "
             "ORDER BY v.available_at DESC,v.retrieved_at DESC,v.version DESC LIMIT 1) ORDER BY f.available_at",
-            (instrument_id, at, at, at)).fetchall()
+            (instrument_id, at, at, LEGACY_FACT_SECTION, at)).fetchall()
         return [FinancialFact.from_dict(json.loads(row["payload"])) for row in rows]
 
     def save_forecast_model(self, version: str, created_at: datetime, trained_until: datetime, payload: dict) -> None:
@@ -690,6 +693,13 @@ class JournalRepository:
                                "AND report_kind='screening' AND state='delivered' ORDER BY created_at DESC,rowid DESC LIMIT ?",
                                (user_id, account_id, limit)).fetchall()
         return [dict(row) for row in rows]
+
+    def screening_run(self, user_id: int, account_id: str, screening_id: str):
+        """Доставленный отчёт, содержащий подборку, включая плановые разделы."""
+        row = self._db.execute("SELECT * FROM report_runs WHERE user_id=? AND account_id=? AND state='delivered' "
+                               "AND json_extract(payload,'$.screening.id')=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                               (user_id, account_id, screening_id)).fetchone()
+        return dict(row) if row else None
 
     def save_forecast(self, user_id: int, account_id: str, forecast: GrowthForecast) -> None:
         model = self.get_forecast_model(forecast.model_version)
