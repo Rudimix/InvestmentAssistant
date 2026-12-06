@@ -5,14 +5,14 @@ from datetime import datetime, timedelta, timezone
 import json
 
 from .models import EventBatch, PortfolioAnalysis, SnapshotPosition, data_json
-from .evidence_ingestion import canonical_url
+from .evidence_ingestion import REPORT_DOCUMENT_KINDS, canonical_url
 
 
-def canonical_event_url(url: str | None) -> str | None:
+def canonical_event_url(url: str | None, *, keep_fragment: bool = False) -> str | None:
     if not url:
         return None
     try:
-        return canonical_url(url)
+        return canonical_url(url, keep_fragment=keep_fragment)
     except ValueError:
         return None
 
@@ -36,15 +36,17 @@ def select_events(batch: EventBatch, positions: list[SnapshotPosition], start: d
                 in_period = start.date() <= event_at.date() <= end.date()
             if not in_period:
                 continue
-        url = canonical_event_url(event.url)
+        is_report = event.kind in REPORT_DOCUMENT_KINDS
+        url = canonical_event_url(event.url, keep_fragment=is_report)
         existing = by_id.get(event.id) or by_url.get(url)
         if existing is None:
-            existing = replace(event, instrument_ids=list(event.instrument_ids))
+            existing = replace(event, instrument_ids=list(event.instrument_ids),
+                               kind="report_link" if is_report else event.kind, content="" if is_report else event.content)
             selected.append(existing)
         else:
             existing.instrument_ids = sorted(set(existing.instrument_ids) | set(event.instrument_ids))
-            if event.kind == "report_content" and not existing.content:
-                existing.kind, existing.content = event.kind, event.content
+            if event.kind in REPORT_DOCUMENT_KINDS:
+                existing.kind, existing.content = "report_link", ""
         by_id[event.id] = existing
         if url:
             by_url[url] = existing
@@ -89,7 +91,7 @@ def report_context(analysis: PortfolioAnalysis, events: EventBatch, limit: int =
         if not selected:
             raise ValueError("Рассчитанный контекст превышает доступный объём")
         selected.pop()
-    for event in events.items[:30]:
+    for event in [item for item in events.items if item.kind not in REPORT_DOCUMENT_KINDS][:30]:
         item = asdict(event)
         item["content_truncated"] = len(item["content"]) > 1000
         item["content"] = item["content"][:1000]

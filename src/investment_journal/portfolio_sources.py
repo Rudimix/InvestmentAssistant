@@ -197,16 +197,16 @@ def news_from(raw: dict, requested: SnapshotPosition) -> InstrumentEvent:
 
 
 def report_from(raw: dict, instrument_id: str) -> InstrumentEvent:
-    """Календарные метаданные сохраняются отдельно от реально полученного содержания."""
+    """Сохранить ссылку или календарную запись с доступными датами и периодом."""
     period = " ".join(str(raw.get(key) or "") for key in ("periodYear", "periodType", "periodNum")).strip()
     date = event_time(raw.get("reportDate"))
-    key = sha256(data_json([instrument_id, raw.get("reportDate"), period]).encode()).hexdigest()
-    content = str(raw.get("content") or "")
+    url = source_url(raw.get("url") or raw.get("link"))
+    key = sha256(data_json([instrument_id, raw.get("reportDate"), period, url]).encode()).hexdigest()
     return InstrumentEvent(
-        id=f"report:{key}", kind="report_content" if content else "report_calendar",
+        id=f"report:{key}", kind="report_link" if url else "report_calendar",
         instrument_ids=[instrument_id], title=str(raw.get("title") or "Публикация отчётности"),
-        source=str(raw.get("source") or "T-Invest MCP"), url=source_url(raw.get("url") or raw.get("link")),
-        published_at=event_time(raw.get("publishedAt")), event_at=date, period=period, content=content,
+        source=str(raw.get("source") or "T-Invest MCP"), url=url,
+        published_at=event_time(raw.get("publishedAt")), event_at=date, period=period,
     )
 
 

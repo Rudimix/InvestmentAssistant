@@ -2,13 +2,11 @@
 
 from dataclasses import replace
 from datetime import timedelta
-from io import BytesIO
 import json
 from pathlib import Path
 import unittest
 
 import httpx
-from pypdf import PdfWriter
 
 import _support  # noqa: F401
 from investment_journal.evidence_sources import (
@@ -56,32 +54,29 @@ class HttpSourceTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.aclose)
         return client
 
-    async def test_html_download_has_attribution_and_unknown_publication(self):
-        client = await self.client(lambda request: httpx.Response(200, text="<title>Issuer</title><p>Data</p>"))
-        source = EvidenceSource("issuer", "Issuer", "https://example.com/report", "html", ("TEST",), "2025")
-        result = await client.fetch(source, NOW)
-        self.assertTrue(result.complete)
-        doc = result.documents[0]
-        self.assertEqual(doc.instrument_ids, ["TEST"])
-        self.assertEqual(doc.reporting_period, "2025")
-        self.assertEqual(doc.available_at, NOW)
-        self.assertIsNone(doc.published_at)
+    async def test_report_links_are_registered_without_http_requests(self):
+        client = await self.client(lambda request: self.fail("Report URL was fetched"))
+        for kind in ("html", "pdf"):
+            with self.subTest(kind=kind):
+                source = EvidenceSource("issuer", "Issuer", f"https://example.com/report.{kind}#statements", kind, ("TEST",), "2025")
+                result = await client.fetch(source, NOW)
+                self.assertTrue(result.complete)
+                doc = result.documents[0]
+                self.assertEqual(doc.kind, "report_link")
+                self.assertEqual(doc.content, "")
+                self.assertEqual(doc.url, source.url)
+                self.assertEqual(doc.instrument_ids, ["TEST"])
+                self.assertEqual(doc.reporting_period, "2025")
+                self.assertEqual(doc.available_at, NOW)
+                self.assertIsNone(doc.published_at)
 
-    async def test_rate_limit_and_broken_pdf_do_not_escape_channel(self):
+    async def test_rate_limit_preserves_retry_time(self):
         client = await self.client(lambda request: httpx.Response(429, headers={"Retry-After": "120"}))
         result = await client.fetch(DEFAULT_SOURCES[0], NOW)
         self.assertFalse(result.complete)
         self.assertEqual(result.retry_at, NOW+timedelta(seconds=120))
-        client = await self.client(lambda request: httpx.Response(200, content=b"damaged pdf"))
-        self.assertFalse((await client.fetch(DEFAULT_SOURCES[1], NOW)).complete)
 
-    async def test_scanned_pdf_and_oversized_response_are_explicitly_unavailable(self):
-        writer = PdfWriter()
-        writer.add_blank_page(width=100, height=100)
-        buffer = BytesIO()
-        writer.write(buffer)
-        client = await self.client(lambda request: httpx.Response(200, content=buffer.getvalue()))
-        self.assertFalse((await client.fetch(DEFAULT_SOURCES[1], NOW)).complete)
+    async def test_oversized_feed_is_explicitly_unavailable(self):
         client = await self.client(lambda request: httpx.Response(200, content=b"123456789"))
         result = await client.fetch(replace(DEFAULT_SOURCES[0], max_bytes=5), NOW)
         self.assertFalse(result.complete)

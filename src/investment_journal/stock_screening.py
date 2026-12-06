@@ -7,14 +7,21 @@ from hashlib import sha256
 import json
 
 from .broker_metadata import enrich_snapshot_sectors
+from .evidence_ingestion import REPORT_DOCUMENT_KINDS
 from .models import SnapshotPosition, data_json, timestamp
-from .stock_fundamentals import compare_industry, fundamental_analysis, load_capitalizations, issuer_capitalizations
+from .stock_fundamentals import FundamentalAnalysis
 from .stock_technicals import combined_rank, rank_technicals, technical_analysis
 from .stock_universe import StockUniverseService
 from .growth_forecast import ForecastService
 
 
 MODES = {"fundamental", "technical", "combined"}
+REPORT_LINKS_METHODOLOGY = "report-links-v1"
+
+
+def report_links(repo, identifiers, as_of):
+    return [{"title": doc.title, "url": doc.url, "source": doc.source, "period": doc.reporting_period}
+            for doc in repo.available_documents(sorted(identifiers), as_of) if doc.kind in REPORT_DOCUMENT_KINDS]
 
 
 def screening_with_sources(repo, screening):
@@ -27,9 +34,7 @@ def screening_with_sources(repo, screening):
         identifiers = set(entry.get("inputs", {}).get("issuer_financial_ids", []))
         identifiers.update(filter(None, (entry["instrument_id"], entry["ticker"], entry["asset_id"],
                                          f"{entry['ticker']}_{entry['class_code']}")))
-        documents = repo.available_documents(sorted(identifiers), timestamp(screening["as_of"]))
-        sources = [{"title": doc.title, "url": doc.url, "source": doc.source}
-                   for doc in documents if doc.kind == "report_content"]
+        sources = report_links(repo, identifiers, timestamp(screening["as_of"]))
         sources.extend(candidate.get("evidence", []))
         for source in sources:
             links[source.get("url") or source.get("title") or source["source"]] = source
@@ -108,65 +113,39 @@ class StockScreeningService:
         snapshot.observed_at = timestamp(self.clock())
         await enrich_snapshot_sectors(self.repo, market, snapshot, self.clock)
         quality = list(universe.quality)
-        capitals = {}
-        if mode != "technical":
-            if self.evidence:
-                positions = [SnapshotPosition(entry.instrument_id, entry.ticker, "share", Decimal(0), entry.currency,
-                    instrument_id=entry.instrument_id, asset_id=entry.asset_id) for entry in entries]
-                end = timestamp(self.clock())
-                events = await self.evidence.collect(market, positions, end-timedelta(days=1100), end)
-                quality.extend(events.quality)
-            capitals, limitations = await load_capitalizations(self.repo, market, [entry.asset_id for entry in universe.entries if entry.in_scope], self.clock)
-            quality.extend(limitations)
-            capitals = issuer_capitalizations(universe.entries, capitals)
+        if mode != "technical" and self.evidence:
+            positions = [SnapshotPosition(entry.instrument_id, entry.ticker, "share", Decimal(0), entry.currency,
+                instrument_id=entry.instrument_id, asset_id=entry.asset_id) for entry in entries]
+            end = timestamp(self.clock())
+            events = await self.evidence.collect(market, positions, end-timedelta(days=1100), end)
+            quality.extend(events.quality)
         as_of = timestamp(self.clock())
         forecasts = self.forecasts.for_request(mode, as_of)
         if snapshot.account_id != universe.account_id:
             raise ValueError("Счёт изменился при подготовке подборки")
-        fundamentals, technicals, proofs, source_facts = [], [], [], []
+        technicals = [technical_analysis(entry, as_of) for entry in entries]
+        rank_technicals(technicals)
+        forecasts = self.forecasts.for_request(mode, as_of) if mode == "technical" else None
         source_links = {}
-        candidate_sources = {}
-        for entry in entries:
+        candidates = []
+        for entry, technical in zip(entries, technicals):
             financial_ids = {identifier for item in universe.entries if entry.issuer_id and item.issuer_id == entry.issuer_id
                              for identifier in (item.instrument_id, item.ticker, item.asset_id, f"{item.ticker}_{item.class_code}")}
             entry.inputs["issuer_financial_ids"] = sorted(financial_ids)
             identifiers = {entry.instrument_id, entry.asset_id, entry.ticker, f"{entry.ticker}_{entry.class_code}", *financial_ids} - {""}
-            documents = self.repo.available_documents(sorted(identifiers), as_of) if mode != "technical" else []
-            links = [{"title": document.title, "url": document.url, "source": document.source}
-                     for document in documents if document.kind == "report_content"]
-            candidate_sources[entry.instrument_id] = links
+            links = report_links(self.repo, identifiers, as_of) if mode != "technical" else []
             for link in links:
                 source_links[link["url"] or link["title"]] = link
-            facts = {}
-            if mode != "technical":
-                for identifier in {entry.instrument_id, entry.asset_id, entry.ticker, f"{entry.ticker}_{entry.class_code}", *financial_ids}:
-                    for fact in self.repo.get_financial_facts(identifier, as_of):
-                        facts[fact.id, fact.document_version] = fact
-            fundamental = fundamental_analysis(entry, list(facts.values()), capitals.get(entry.asset_id), as_of)
-            fundamentals.append(fundamental)
-            used = {identity for metric in fundamental.metrics.values() for identity in metric.fact_ids}
-            evidence = []
-            for fact in facts.values():
-                if fact.id not in used:
-                    continue
-                document = self.repo.get_document(fact.document_id, fact.document_version)
-                chunk = self.repo.get_evidence_chunk(fact.chunk_id)
-                if document and chunk:
-                    evidence.append({"fact": fact, "url": document.url, "source": document.source,
-                                     "document_version": document.version, "page": chunk.page, "text": chunk.content})
-            proofs.append(evidence)
-            source_facts.append(list(facts.values()))
-            technicals.append(technical_analysis(entry, as_of))
-        compare_industry(fundamentals)
-        rank_technicals(technicals)
-        candidates = []
-        for entry, fundamental, technical, evidence, facts in zip(entries, fundamentals, technicals, proofs, source_facts):
+            fundamental = FundamentalAnalysis(entry.instrument_id, entry.issuer_id or entry.asset_id, entry.sector, "report-links",
+                reasons=["Мультипликаторы недоступны. Отчётность представлена ссылками." if links else
+                         "Мультипликаторы недоступны. Ссылка на отчётность для этой бумаги отсутствует."],
+                methodology=REPORT_LINKS_METHODOLOGY)
             combined = combined_rank(fundamental, technical)
-            score = {"fundamental": fundamental.score, "technical": technical.score, "combined": combined["score"]}[mode]
+            forecast = (forecasts.forecast(user_id, universe.account_id, entry, fundamental, technical, mode, as_of, [])
+                        if forecasts is not None else {"available": False, "reason": "Недоступен без показателей отчётности"})
+            score = technical.score if mode == "technical" else None
             candidates.append({"entry": replace(entry, series=[]), "fundamental": fundamental, "technical": technical,
-                "combined": combined, "score": score, "evidence": evidence,
-                "source_links": candidate_sources[entry.instrument_id],
-                "forecast": forecasts.forecast(user_id, universe.account_id, entry, fundamental, technical, mode, as_of, facts),
+                "combined": combined, "score": score, "evidence": [], "source_links": links, "forecast": forecast,
                 "suitability": candidate_suitability(entry, technical, snapshot, profile)})
         priority = {"conditional": 0, "unknown": 1, "restricted": 2}
         candidates.sort(key=lambda item: (priority[item["suitability"]["status"]], item["score"] is None,
@@ -175,9 +154,9 @@ class StockScreeningService:
             "mode": mode, "profile_revision": profile.revision if profile else None, "candidates": candidates,
             "quality": list(dict.fromkeys(quality)), "methodology": "sector-percentiles-v1",
             "source_links": list(source_links.values()),
-            "snapshot": asdict(snapshot), "capitalizations": capitals,
+            "snapshot": asdict(snapshot), "capitalizations": {},
             "manifest": {"universe": universe.id, "profile_revision": profile.revision if profile else None,
-                         "fundamental_methodology": "confirmed-fundamentals-v1", "technical_methodology": "sector-percentiles-v1"}}
+                         "fundamental_methodology": REPORT_LINKS_METHODOLOGY, "technical_methodology": "sector-percentiles-v1"}}
         result["id"] = sha256(data_json(result).encode()).hexdigest()
         result = json.loads(data_json(result))
         self.repo.save_screening(user_id, universe.account_id, result)

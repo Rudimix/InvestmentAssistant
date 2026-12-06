@@ -90,12 +90,13 @@ class EventSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(batch.quality)
         self.assertNotIn("from", tools.calls[0][1])
 
-    async def test_content_and_link_preserved_and_source_failure_visible(self):
+    async def test_report_link_preserved_and_source_failure_visible(self):
         report = {"reportDate": "2026-11-15", "periodYear": 2026, "content": "Доступные показатели",
                   "url": "https://example.com/report", "publishedAt": "2026-11-15T12:00:00Z"}
         tools = SourceTools({"invest_get_news": [ToolError("unavailable")],
                              "invest_get_instrument_reports": [{"events": [report]}]})
         batch = await fetch_events(MarketDataService(tools, "account"), [self.position()], NOW-timedelta(days=7), NOW)
         self.assertEqual(batch.sources["news:SBER"], "unavailable")
-        self.assertEqual(batch.items[0].kind, "report_content")
+        self.assertEqual(batch.items[0].kind, "report_link")
         self.assertEqual(batch.items[0].url, report["url"])
+        self.assertEqual(batch.items[0].content, "")

@@ -61,7 +61,10 @@ def source_lines(links):
         if url in seen:
             continue
         seen.add(url)
-        lines.extend([link.get("title") or link.get("source") or "Исходный документ", url])
+        label = link.get("title") or link.get("source") or "Исходный документ"
+        if link.get("period"):
+            label += " · " + link["period"]
+        lines.extend([label, url])
     if missing:
         lines.append("Для части материалов исходная ссылка отсутствует")
     return ["", "Источники", *lines] if lines else []
@@ -78,9 +81,11 @@ def number(value):
 
 def candidate_lines(candidate, mode, include_sources=True):
     entry = candidate["entry"]
+    score = candidate["score"]
+    rank = f"{number(score)} из 100" if score is not None else "недоступен"
     lines = [candidate_title(candidate),
              f"Исходная цена {number(entry['price'])} {entry['currency'].upper()} · дата свечи {str(entry['price_at'])[:10]}",
-             f"Отраслевой ранг {number(candidate['score'])} из 100"]
+             f"Отраслевой ранг · {rank}"]
     if mode != "technical":
         lines.extend(["", "Фундаментальный анализ"])
         fundamental = candidate["fundamental"]

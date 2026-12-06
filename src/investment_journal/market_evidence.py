@@ -3,7 +3,7 @@
 from dataclasses import replace
 import re
 
-from .evidence_ingestion import ingest_event
+from .evidence_ingestion import REPORT_DOCUMENT_KINDS, ingest_event
 from .evidence_search import index_stored_document
 from .models import EvidenceDocument, EventBatch, InstrumentEvent
 from .portfolio_events import select_events
@@ -27,16 +27,18 @@ def bind_document(document: EvidenceDocument, positions, aliases: dict[str, list
 
 
 def evidence_events(repo, positions, start, end, as_of, sources: dict[str, str] | None = None,
-                    quality: list[str] | None = None) -> EventBatch:
+                    quality: list[str] | None = None, calendar: list[InstrumentEvent] | None = None) -> EventBatch:
     documents = repo.available_documents(position_identifiers(positions), as_of)
-    items = [InstrumentEvent(f"evidence:{doc.id}:{doc.version}", doc.kind, doc.instrument_ids, doc.title, doc.source,
-                              doc.url, published_at=doc.published_at, event_at=doc.published_at,
-                              period=doc.reporting_period, content=doc.content) for doc in documents]
+    items = [InstrumentEvent(f"evidence:{doc.id}:{doc.version}",
+                              "report_link" if doc.kind in REPORT_DOCUMENT_KINDS else doc.kind, doc.instrument_ids, doc.title, doc.source,
+                              doc.url, published_at=doc.published_at, event_at=doc.report_date or doc.published_at,
+                              period=doc.reporting_period, content="" if doc.kind in REPORT_DOCUMENT_KINDS else doc.content) for doc in documents]
     limitations = list(quality or [])
     if not documents:
         limitations.append("Материалы с подтверждённой доступностью на дату анализа не найдены")
     if any(doc.published_at is None for doc in documents):
         limitations.append("Время публикации части материалов неизвестно, доступность ограничена первым получением версии")
+    items.extend(calendar or [])
     return select_events(EventBatch(items, dict(sources or {}), limitations, len(items)), positions, start, end)
 
 

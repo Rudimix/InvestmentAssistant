@@ -11,7 +11,6 @@ import re
 from .evidence_search import index_document, normalized_tokens
 from .evidence_ingestion import ingest_document
 from .evidence_sources import EvidenceHttpClient, source_registry
-from .financial_extraction import PDF_LAYOUT_VERSION
 from .market_evidence import evidence_events, ingest_market_events
 from .mcp_client import ToolError
 from .models import EvidenceDocument, data_json, timestamp
@@ -82,14 +81,14 @@ class EvidenceService:
             return IssuerIndex(cached["payload"].get("rows", []) if cached else []), ["Имена эмитентов недоступны или используются из датированного кэша"]
 
     async def _refresh(self, source) -> dict:
-        key = "evidence-source:"+sha256(data_json(asdict(source)).encode()).hexdigest()
+        prefix = "evidence-source:" if source.format == "rss" else "evidence-report-link:"
+        key = prefix+sha256(data_json(asdict(source)).encode()).hexdigest()
         async with self._locks[key]:
             now = self.clock()
             cached = self.repo.get_source_refresh(key)
             if cached and cached["retry_at"] and timestamp(cached["retry_at"]) > now:
                 return cached
             if (cached and cached["status"] == "complete" and cached["last_success_at"]
-                    and (source.format != "pdf" or cached["payload"].get("pdf_layout") == PDF_LAYOUT_VERSION)
                     and now-timestamp(cached["last_success_at"]) < timedelta(seconds=source.refresh_seconds)):
                 return cached
             for attempt in range(2):
@@ -100,14 +99,12 @@ class EvidenceService:
             now = self.clock()
             if result.complete:
                 documents = [asdict(replace(doc, retrieved_at=now)) for doc in result.documents]
-                payload = {"documents": documents, "pages": result.pages, "quality": result.quality}
-                if source.format == "pdf":
-                    payload.update(pdf_layout=PDF_LAYOUT_VERSION, financial_pages=result.financial_pages)
+                payload = {"documents": documents, "quality": result.quality}
                 self.repo.save_source_refresh(key, "complete", json.loads(data_json(payload)), now)
             else:
                 failures = (cached["failures"] if cached else 0)+1
                 retry_at = result.retry_at or now+timedelta(seconds=min(3600, 30*2**min(failures-1, 10)))
-                payload = dict(cached["payload"]) if cached else {"documents": [], "pages": {}}
+                payload = dict(cached["payload"]) if cached else {"documents": []}
                 payload["quality"] = result.quality
                 self.repo.save_source_refresh(key, "partial" if payload["documents"] else "unavailable", payload,
                                                retry_at=retry_at, failures=failures)
@@ -125,19 +122,16 @@ class EvidenceService:
         freshness = {}
         for source in self.sources:
             cached = await self._refresh(source)
-            sources[source.id] = cached["status"]
-            freshness[source.id] = {"name": source.name, "last_success_at": cached["last_success_at"],
-                                    "status": cached["status"], "retry_at": cached["retry_at"]}
+            sources[source.id] = "link_only" if source.format != "rss" and cached["status"] == "complete" else cached["status"]
+            if source.format == "rss":
+                freshness[source.id] = {"name": source.name, "last_success_at": cached["last_success_at"],
+                                        "status": cached["status"], "retry_at": cached["retry_at"]}
             payload = cached["payload"]
             quality.extend(payload.get("quality", []))
             if cached["status"] != "complete":
                 quality.append(f"{source.name} · сохранённые данные получены {cached['last_success_at'] or 'успешная загрузка отсутствует'}")
             for raw_document in payload.get("documents", []):
                 document = EvidenceDocument.from_dict(raw_document)
-                pages = payload.get("pages", {}).get(document.id)
-                financial_pages = None
-                if source.format == "pdf":
-                    financial_pages = payload.get("financial_pages", {}).get(document.id, [])
                 original = document
                 document = issuers.bind(original)
                 added = set(document.instrument_ids)-set(original.instrument_ids)
@@ -147,13 +141,12 @@ class EvidenceService:
                 try:
                     if added and original.instrument_ids:
                         ingest_document(self.repo, original)
-                    _, extracted_quality = index_document(self.repo, document, pages, binding_confirmed_at=binding_at,
-                                                          financial_pages=financial_pages)
-                    quality.extend(f"{source.name} · {reason}" for reason in extracted_quality)
+                    index_document(self.repo, document, binding_confirmed_at=binding_at)
                 except (ValueError, TypeError, KeyError):
                     sources[source.id] = "partial"
                     quality.append(f"{source.name} · часть материала не удалось связать с индексом")
         cutoff = timestamp(as_of) if as_of is not None else self.clock()
-        batch = evidence_events(self.repo, positions, start, end, cutoff, sources, list(dict.fromkeys(quality)))
+        calendar = [event for event in raw.items if event.kind == "report_calendar"]
+        batch = evidence_events(self.repo, positions, start, end, cutoff, sources, list(dict.fromkeys(quality)), calendar)
         batch.freshness = freshness
         return batch

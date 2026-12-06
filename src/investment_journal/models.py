@@ -525,6 +525,7 @@ class EvidenceDocument(AnalyticalRecord):
     instrument_ids: list[str] = field(default_factory=list)
     kind: str = "news"
     reporting_period: str = ""
+    report_date: datetime | None = None
 
 
 @dataclass

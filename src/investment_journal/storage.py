@@ -4,12 +4,11 @@ import sqlite3
 import json
 from hashlib import sha256
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .financial_extraction import LEGACY_FACT_SECTION
 from .models import (
     AdviceProposal, BrokerMetadataRecord, CorporateEvent, DailyObservation, Decision, DecisionDraft, EvidenceChunk, EvidenceDocument, FinancialFact,
     GrowthForecast, HistoricalState, InvestorProfile, PortfolioOperation, PortfolioSnapshot,
@@ -392,12 +391,15 @@ class JournalRepository:
             self._save_document(document)
 
     def _save_document(self, document: EvidenceDocument) -> None:
+        payload = asdict(document)
+        if document.report_date is None:
+            payload.pop("report_date")
         self._insert_immutable("evidence_documents", {
             "id": document.id, "version": document.version, "source": document.source, "url": document.url,
             "retrieved_at": _utc_text(document.retrieved_at),
             "published_at": _utc_text(document.published_at) if document.published_at else None,
             "available_at": _utc_text(document.available_at) if document.available_at else None,
-            "payload": data_json(document),
+            "payload": data_json(payload),
         }, ("id", "version"))
 
     def ingest_evidence(self, document: EvidenceDocument, canonical_url: str, fingerprint: str,
@@ -413,7 +415,7 @@ class JournalRepository:
             prior = self.get_document(identity, document.version)
             versions = self.document_versions(identity)
             current = versions[-1] if versions else None
-            fields = ("title", "content", "kind", "reporting_period", "published_at")
+            fields = ("title", "content", "kind", "reporting_period", "published_at", "report_date")
             if current and all(getattr(current, field) == getattr(document, field) for field in fields):
                 prior = current
             elif prior and current and document.retrieved_at > current.retrieved_at:
@@ -423,7 +425,9 @@ class JournalRepository:
                 prior = self.get_document(identity, revision)
             binding_at = binding_confirmed_at or document.retrieved_at
             initial_ids = document.instrument_ids if binding_at <= document.retrieved_at else []
-            stored = prior or replace(document, id=identity, url=canonical_url, available_at=document.retrieved_at, instrument_ids=initial_ids)
+            stored = prior or replace(document, id=identity,
+                                      url=document.url if document.kind == "report_link" else canonical_url,
+                                      available_at=document.retrieved_at, instrument_ids=initial_ids)
             self._save_document(stored)
             self._db.execute("INSERT OR IGNORE INTO evidence_fingerprints VALUES(?,?,?)", (fingerprint, identity, stored.version))
             self._db.execute("INSERT OR IGNORE INTO evidence_attributions VALUES(?,?,?,?,?,?,?)",
@@ -432,11 +436,6 @@ class JournalRepository:
             self._db.executemany("INSERT OR IGNORE INTO evidence_instruments VALUES(?,?,?,?)",
                                  [(identity, stored.version, key, _utc_text(binding_at)) for key in set(document.instrument_ids)-{ "" }])
         return stored
-
-    def evidence_instrument_time(self, document_id: str, version: str, instrument_id: str):
-        row = self._db.execute("SELECT confirmed_at FROM evidence_instruments WHERE document_id=? AND document_version=? AND instrument_id=?",
-                               (document_id, version, instrument_id)).fetchone()
-        return timestamp(row["confirmed_at"]) if row else None
 
     def _document_at(self, payload: str, as_of: datetime) -> EvidenceDocument:
         document = EvidenceDocument.from_dict(json.loads(payload))
@@ -484,6 +483,7 @@ class JournalRepository:
             "FROM evidence_search JOIN evidence_chunks c ON c.id=evidence_search.chunk_id "
             "JOIN evidence_documents d ON d.id=c.document_id AND d.version=c.document_version "
             "WHERE evidence_search MATCH ? AND d.available_at<=? "
+            "AND COALESCE(json_extract(d.payload,'$.kind'),'') NOT IN ('report_content','report_link') "
             f"AND (EXISTS(SELECT 1 FROM json_each(d.payload,'$.instrument_ids') WHERE value IN ({placeholders})) "
             f"OR EXISTS(SELECT 1 FROM evidence_instruments i WHERE i.document_id=d.id AND i.document_version=d.version "
             f"AND i.instrument_id IN ({placeholders}) AND i.confirmed_at<=?)) "
@@ -533,7 +533,7 @@ class JournalRepository:
             "AND COALESCE(json_extract(c.payload,'$.section'),'')<>? "
             "AND d.version=(SELECT v.version FROM evidence_documents v WHERE v.id=d.id AND v.available_at<=? "
             "ORDER BY v.available_at DESC,v.retrieved_at DESC,v.version DESC LIMIT 1) ORDER BY f.available_at",
-            (instrument_id, at, at, LEGACY_FACT_SECTION, at)).fetchall()
+            (instrument_id, at, at, "Финансовая отчётность", at)).fetchall()
         return [FinancialFact.from_dict(json.loads(row["payload"])) for row in rows]
 
     def save_forecast_model(self, version: str, created_at: datetime, trained_until: datetime, payload: dict) -> None:

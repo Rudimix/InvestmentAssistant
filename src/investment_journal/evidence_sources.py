@@ -1,7 +1,6 @@
-"""Публичные RSS, HTML и PDF с собственным HTTP-клиентом и происхождением."""
+"""Загрузка публичных новостей и регистрация ссылок на отчётность."""
 
 from dataclasses import dataclass, field
-import asyncio
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -12,11 +11,8 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 import httpx
-from pdfminer.pdfexceptions import PDFException
-from pypdf.errors import PyPdfError
 
 from .mcp_client import ssl_context
-from .financial_extraction import extract_pdf_financial_pages, extract_pdf_pages
 from .models import EvidenceDocument, timestamp
 
 
@@ -60,12 +56,10 @@ class SourceResult:
     source_id: str
     retrieved_at: datetime
     documents: list[EvidenceDocument] = field(default_factory=list)
-    pages: dict[str, list[str]] = field(default_factory=dict)
     complete: bool = False
     quality: list[str] = field(default_factory=list)
     retry_at: datetime | None = None
     temporary: bool = False
-    financial_pages: dict[str, list[str]] = field(default_factory=dict)
 
 
 def publication_time(value: str | None) -> datetime | None:
@@ -125,7 +119,7 @@ def _document(source, url, title, content, at, published=None):
     return EvidenceDocument(sha256(url.encode()).hexdigest(), sha256(content.encode()).hexdigest(),
                             source.name, url, title, content, at, published_at=published,
                             available_at=published or at, instrument_ids=list(source.instrument_ids),
-                            kind="news" if source.format == "rss" else "report_content",
+                            kind="news" if source.format == "rss" else "report_link",
                             reporting_period=source.reporting_period)
 
 
@@ -160,6 +154,10 @@ class EvidenceHttpClient:
 
     async def fetch(self, source: EvidenceSource, at: datetime) -> SourceResult:
         result = SourceResult(source.id, timestamp(at))
+        if source.format != "rss":
+            result.documents = [_document(source, source.url, source.name, "", result.retrieved_at)]
+            result.complete = True
+            return result
         try:
             async with self.client.stream("GET", source.url) as response:
                 if response.status_code == 429:
@@ -175,25 +173,9 @@ class EvidenceHttpClient:
                         raise ValueError("Материал превышает настроенный предел загрузки")
                     parts.append(part)
                 content = b"".join(parts)
-                url = str(response.url)
-                encoding = response.encoding or "utf-8"
-            if source.format == "rss":
-                result.documents = parse_feed(source, content, at)
-            elif source.format == "html":
-                text, title, published = html_text(content.decode(encoding))
-                result.documents = [_document(source, url, title or source.name, text, at, published)]
-            else:
-                pages = await asyncio.to_thread(extract_pdf_pages, content)
-                if not any(page.strip() for page in pages):
-                    raise ValueError("PDF не содержит извлекаемого текста")
-                doc = _document(source, url, source.name, "\n\n".join(pages), at)
-                result.documents, result.pages[doc.id] = [doc], pages
-                try:
-                    result.financial_pages[doc.id] = await asyncio.to_thread(extract_pdf_financial_pages, content, pages)
-                except (PDFException, ValueError):
-                    result.quality.append(f"{source.name} · не удалось извлечь колонки финансовой отчётности")
+            result.documents = parse_feed(source, content, at)
             result.complete = True
-        except (httpx.HTTPError, ValueError, TypeError, UnicodeError, OverflowError, ET.ParseError, PyPdfError) as exc:
+        except (httpx.HTTPError, ValueError, TypeError, OverflowError, ET.ParseError) as exc:
             result.temporary = isinstance(exc, httpx.RequestError) or isinstance(exc, httpx.HTTPStatusError) and (
                 exc.response.status_code == 429 or exc.response.status_code >= 500)
             result.quality.append(f"{source.name} · загрузка или извлечение недоступны · {type(exc).__name__}")

@@ -18,9 +18,8 @@ from aiogram.methods import SendMessage
 from investment_journal.connections import Connections
 from investment_journal.storage import JournalRepository
 from investment_journal.mcp_client import ToolError
-from investment_journal.models import Account, EventBatch, EvidenceDocument, PortfolioSnapshot, SnapshotPosition
+from investment_journal.models import Account, EventBatch, EvidenceChunk, EvidenceDocument, FinancialFact, PortfolioSnapshot, SnapshotPosition
 from investment_journal.evidence_ingestion import ingest_document
-from investment_journal.evidence_search import index_document
 from investment_journal.portfolio_reports import PortfolioReportService
 from investment_journal.stock_screening import StockScreeningService, candidate_suitability, screening_with_sources
 from investment_journal.stock_formatting import candidate_lines, screening_parts, source_lines
@@ -62,26 +61,18 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.repo._db.execute("SELECT count(*) FROM portfolio_snapshots").fetchone()[0], 0)
         fundamental = "\n".join(candidate_lines(candidate, "fundamental"))
         technical = "\n".join(candidate_lines(candidate, "technical"))
-        self.assertIn("Подтверждённый показатель", fundamental)
+        self.assertIn("Мультипликаторы недоступны", fundamental)
         self.assertNotIn("RSI 14", fundamental)
         self.assertIn("RSI 14", technical)
-        self.assertNotIn("Подтверждённый показатель", technical)
+        self.assertNotIn("Мультипликаторы недоступны", technical)
 
-    async def test_failed_extraction_keeps_document_links_and_compacts_messages(self):
+    async def test_screening_displays_links_and_restores_legacy_links_at_the_original_date(self):
         url = "https://example.com/annual-report.pdf"
         document = EvidenceDocument("report", "version", "Эмитент", url, "Годовая отчётность", "Нераспознанная таблица",
                                     NOW, instrument_ids=["SBER_TQBR"], kind="report_content")
         ingest_document(self.repo, document)
         warnings = [f"Отчёт · Страница {index} · период показателя cash не подтверждён" for index in range(1, 40)]
         self.service.evidence = SimpleNamespace(collect=AsyncMock(return_value=EventBatch(quality=warnings)))
-        original_call = self.market.report_call
-
-        async def report_call(name, arguments):
-            if name == "invest_get_asset_fundamentals":
-                return {"fundamentals": []}
-            return await original_call(name, arguments)
-
-        self.market.report_call = report_call
         result = await self.service.prepare(self.user.id, self.market, "combined", None)
         self.assertIn(url, [link["url"] for link in result["source_links"]])
         self.assertFalse(result["candidates"][0]["fundamental"]["metrics"])
@@ -92,7 +83,7 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Страница 39", rendered)
         self.assertNotIn("показателя cash", rendered)
         self.assertNotIn("Версия дневной истории", rendered)
-        self.assertIn("Финансовые показатели подтверждены частично", rendered)
+        self.assertIn("Мультипликаторы недоступны", rendered)
         legacy = deepcopy(result)
         legacy.pop("source_links")
         for candidate in legacy["candidates"]:
@@ -109,28 +100,25 @@ class ScreeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Для части материалов исходная ссылка отсутствует", lines)
         self.assertNotIn("javascript:", "\n".join(lines))
 
-    async def test_screening_retains_source_fragment_for_calculated_profit_growth(self):
-        page = ("Консолидированная отчетность МСФО\nЗа год, закончившийся 31 декабря 2025 года\n"
-                "в миллионах рублей    2025    2024\nЧистая прибыль    100    80")
+    async def test_new_screening_ignores_archived_report_numbers_and_retains_technical_features(self):
+        page = "Чистая прибыль 100"
         document = EvidenceDocument("report", "version", "Эмитент", "https://example.com/report.pdf",
                                     "Отчётность", page, NOW, instrument_ids=["SBER"], kind="report_content")
-        index_document(self.repo, document, [page])
-        original_call = self.market.report_call
-
-        async def report_call(name, arguments):
-            if name == "invest_get_asset_fundamentals":
-                return {"fundamentals": []}
-            return await original_call(name, arguments)
-
-        self.market.report_call = report_call
+        stored = ingest_document(self.repo, document)
+        chunk = EvidenceChunk("page-5", stored.id, stored.version, page, page=5)
+        self.repo.save_evidence_chunk(chunk, "чист прибыль")
+        for year, value in ((2024, 80), (2025, 100)):
+            self.repo.save_financial_fact(FinancialFact(str(year), "SBER", "net_profit", D(value), "money", "rub",
+                f"{year}-01-01", f"{year}-12-31", stored.id, stored.version, chunk.id, NOW, standard="IFRS", consolidated=True))
+        self.assertEqual(len(self.repo.get_financial_facts("SBER", NOW)), 2)
         result = await self.service.prepare(self.user.id, self.market, "combined", None)
         candidate = result["candidates"][0]
-        self.assertIn("net_profit_growth", candidate["fundamental"]["metrics"])
-        self.assertTrue(candidate["evidence"])
-        for item in candidate["evidence"]:
-            self.assertEqual(item["url"], document.url)
-            self.assertEqual(item["page"], 1)
-            self.assertIn("Чистая прибыль", item["text"])
+        self.assertEqual(candidate["source_links"][0]["url"], document.url)
+        self.assertFalse(candidate["evidence"])
+        self.assertFalse(candidate["fundamental"]["metrics"])
+        self.assertIsNone(candidate["score"])
+        self.assertFalse(candidate["forecast"]["available"])
+        self.assertIn("rsi14", candidate["technical"]["features"])
 
     async def test_profile_concentration_cash_horizon_and_partial_currency(self):
         entry = technical_fixtures.TechnicalTests().entry()

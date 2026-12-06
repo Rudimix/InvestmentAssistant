@@ -8,9 +8,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .models import EvidenceDocument, InstrumentEvent, data_json
 
 TRACKING_PARAMETERS = {"fbclid", "gclid", "yclid", "_openstat", "mc_cid", "mc_eid"}
+REPORT_DOCUMENT_KINDS = {"report_link", "report_content"}
 
 
-def canonical_url(url: str) -> str:
+def canonical_url(url: str, *, keep_fragment: bool = False) -> str:
     parts = urlsplit(url)
     if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username or parts.password:
         raise ValueError("Требуется публичная ссылка HTTP или HTTPS")
@@ -21,7 +22,7 @@ def canonical_url(url: str) -> str:
         host += f":{parts.port}"
     query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
              if not key.lower().startswith("utm_") and key.lower() not in TRACKING_PARAMETERS]
-    return urlunsplit((parts.scheme.lower(), host, parts.path or "/", urlencode(sorted(query)), ""))
+    return urlunsplit((parts.scheme.lower(), host, parts.path or "/", urlencode(sorted(query)), parts.fragment if keep_fragment else ""))
 
 
 def ingest_document(repo, document: EvidenceDocument, binding_confirmed_at=None) -> EvidenceDocument:
@@ -30,11 +31,16 @@ def ingest_document(repo, document: EvidenceDocument, binding_confirmed_at=None)
     Дата публикации остаётся атрибуцией источника. Первое получение текущего
     текста само по себе не подтверждает доступность этой версии в прошлом.
     """
-    url = canonical_url(document.url)
+    url = canonical_url(document.url, keep_fragment=document.kind == "report_link")
     normalized = lambda text: " ".join(unicodedata.normalize("NFKC", text).split())
     material = {"title": normalized(document.title), "content": normalized(document.content),
                 "kind": document.kind,
                 "period": document.reporting_period, "published_at": document.published_at}
+    if document.kind == "report_link":
+        material["url"] = url
+        material["content"] = ""
+        material["report_date"] = document.report_date
+        document = replace(document, content="")
     fingerprint = sha256(data_json(material).encode()).hexdigest()
     material.update(title=document.title, content=document.content)
     version = sha256(data_json(material).encode()).hexdigest()
@@ -43,13 +49,15 @@ def ingest_document(repo, document: EvidenceDocument, binding_confirmed_at=None)
 
 
 def ingest_event(repo, event: InstrumentEvent, retrieved_at, bind=None) -> EvidenceDocument | None:
-    """Календарь и событие без исходной ссылки не становятся содержанием отчётности."""
-    if not event.url or not event.content.strip() or event.kind == "report_calendar":
+    """Хранить текст новости или исходную ссылку отчётности."""
+    report = event.kind in REPORT_DOCUMENT_KINDS
+    if not event.url or (not report and (event.kind != "news" or not event.content.strip())):
         return None
     document = EvidenceDocument(event.id, "", event.source, event.url, event.title,
-                                event.content, event.retrieved_at or retrieved_at, published_at=event.published_at,
+                                "" if report else event.content, event.retrieved_at or retrieved_at, published_at=event.published_at,
                                 instrument_ids=event.instrument_ids,
-                                kind="news" if event.kind == "news" else "report_content", reporting_period=event.period)
+                                kind="report_link" if report else "news", reporting_period=event.period,
+                                report_date=event.event_at if report else None)
     bound = bind(document) if bind else document
     added = set(bound.instrument_ids)-set(document.instrument_ids)
     if added and document.instrument_ids:

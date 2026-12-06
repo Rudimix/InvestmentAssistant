@@ -139,10 +139,10 @@ def portfolio_report_parts(analysis: PortfolioAnalysis, events: EventBatch, expl
     for index, event in enumerate(events.items, 1):
         event_at = event.published_at or event.event_at
         date = event_at.strftime("%d.%m.%Y %H:%M UTC") if event_at else "дата источником не предоставлена"
-        kind = "Календарь публикаций" if event.kind == "report_calendar" else "Опубликованный материал"
+        kind = {"report_calendar": "Календарь публикаций", "report_link": "Финансовая отчётность"}.get(event.kind, "Опубликованный материал")
         add(f"{index}. {event.title}\n{kind}, {date}\nИсточник — {event.source}\n{event.period}".rstrip())
         if event.url:
-            link_text = "Открыть источник"
+            link_text = "Открыть отчётность" if event.kind == "report_link" else "Открыть источник"
             segments.append((f'<a href="{escape(event.url, quote=True)}">{link_text}</a>', text_units(link_text)))
         else:
             add("Исходная ссылка источником не предоставлена")
