@@ -1,6 +1,7 @@
 import io
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
@@ -13,6 +14,7 @@ from investment_journal.__main__ import build_dispatcher
 from investment_journal.bot import COMMANDS
 from investment_journal.config import load_settings
 from investment_journal.forecast_chart import forecast_chart
+from investment_journal.forecast_engines import MODEL_NAMES, ForecastModelError, _validate
 from investment_journal.forecast_training import months_later
 from investment_journal.models import DailyObservation
 from investment_journal.price_forecast import PriceForecastUnavailable, calculate_price_scenarios
@@ -25,7 +27,7 @@ def observations(as_of):
     month = as_of.replace(day=1)
     closes = {
         (months_later(month, -offset) - timedelta(days=1)).date(): 100 + (offset % 11) * 2
-        for offset in range(43)
+        for offset in range(56)
     }
     closes[(as_of - timedelta(days=2)).date()] = 123
     return [
@@ -51,9 +53,15 @@ class PriceForecastTests(unittest.TestCase):
 
     def test_stale_short_and_discontinuous_history(self):
         series = observations(AT)
-        for sample in (series[-10:], series[:-1][:35], series[:30] + series[31:]):
+        for sample in (series[-10:], series[:-1][:35], series[:37] + series[38:]):
             with self.assertRaises(PriceForecastUnavailable):
                 calculate_price_scenarios("SBER_TQBR", sample, 12, AT)
+
+    def test_worker_result_checks_bounds_shape_and_finite_values(self):
+        self.assertEqual(_validate([[None, .1, None]], 1, False), [[None, .1, None]])
+        for output in ([[.4, .1, .3]], [[0, float("inf"), .5]], [[None, .1, None]], []):
+            with self.assertRaises((ValueError, TypeError)):
+                _validate(output, 1, True)
 
 
 class ForecastTool(FakeToolClient):
@@ -78,6 +86,15 @@ class ForecastDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(connections.repo.close)
         settings = load_settings({"TELEGRAM_BOT_TOKEN": "42:TEST"}, dotenv=None)
         dispatcher = build_dispatcher(settings, connections)
+        infer = AsyncMock(side_effect=[
+            [[-.2, .03, .4]] * 6,
+            [[None, .07, None]] * 3,
+            ForecastModelError("Расчёт недоступен"),
+        ])
+        dispatcher["forecast_engines"] = SimpleNamespace(
+            names={key: MODEL_NAMES[key] for key in ("historical", "chronos2", "ttm")},
+            predict=infer,
+        )
         bot = Bot("42:TEST")
         self.addAsyncCleanup(bot.session.close)
         chat = Chat(id=7, type="private")
@@ -93,6 +110,12 @@ class ForecastDispatcherTests(unittest.IsolatedAsyncioTestCase):
             await dispatcher.feed_update(bot, Update(update_id=1, message=message))
             return sent[-1]
 
+        async def click(button):
+            stored = Message(message_id=2, date=AT, chat=chat, text="Параметры прогноза")
+            callback = CallbackQuery(id="callback", from_user=user, chat_instance="test", message=stored,
+                                     data=button.callback_data)
+            await dispatcher.feed_update(bot, Update(update_id=2, callback_query=callback))
+
         with patch.object(Bot, "__call__", AsyncMock(side_effect=record)):
             self.assertIn("/forecast", (await send("/start")).text)
             self.assertIn("Введите тикер", (await send("/forecast")).text)
@@ -100,15 +123,31 @@ class ForecastDispatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum(map(len, choices)), 12)
             button = choices[1][1]
             self.assertEqual(button.text, "6 мес.")
-            stored = Message(message_id=2, date=AT, chat=chat, text="Горизонт")
-            callback = CallbackQuery(id="callback", from_user=user, chat_instance="test", message=stored,
-                                     data=button.callback_data)
-            await dispatcher.feed_update(bot, Update(update_id=2, callback_query=callback))
+            await click(button)
+            self.assertIsInstance(sent[-2], AnswerCallbackQuery)
+            self.assertIn("Выберите модель", sent[-1].text)
+            models = [row[0] for row in sent[-1].reply_markup.inline_keyboard]
+            self.assertEqual([item.text for item in models], [MODEL_NAMES[key] for key in ("historical", "chronos2", "ttm")])
+            await click(models[1])
             self.assertIsInstance(sent[-2], AnswerCallbackQuery)
             self.assertIsInstance(sent[-1], SendPhoto)
             self.assertIn("прогноз на 6 мес.", sent[-1].caption)
             self.assertIn("Сценарный диапазон", sent[-1].caption)
-            self.assertIsInstance(await send("/forecast SBER 12"), SendPhoto)
+            self.assertIn("Chronos-2", sent[-1].caption)
+            self.assertEqual(infer.await_args.args[0], "chronos2")
+            self.assertEqual(len(infer.await_args.args[1]), 52)
+            self.assertEqual(infer.await_args.args[2], 6)
+            point = await send("/forecast SBER 3 ttm")
+            self.assertIn("TinyTimeMixer R2.1", point.caption)
+            self.assertNotIn("Сценарный диапазон", point.caption)
+            failure = await send("/forecast SBER 6 chronos2")
+            self.assertIn("Расчёт недоступен", failure.text)
+            self.assertEqual(failure.reply_markup.inline_keyboard[0][0].callback_data, models[0].callback_data)
+            self.assertIn("Модель сейчас недоступна", (await send("/forecast SBER 6 timesfm25")).text)
+            historical = await send("/forecast SBER 12")
+            self.assertIsInstance(historical, SendPhoto)
+            self.assertIn("Исторический диапазон", historical.caption)
+            self.assertEqual(infer.await_count, 3)
             self.assertIn("от 1 до 12", (await send("/forecast SBER 13")).text)
             self.assertIn("не найден", (await send("/forecast MISSING 6")).text)
             await send("/forecast")

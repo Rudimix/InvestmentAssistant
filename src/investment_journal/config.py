@@ -77,6 +77,7 @@ class Settings:
     evidence_sources_path: Path | None = None
     evidence_ca_files: tuple[str, ...] = ()
     forecast_models_path: Path = Path("forecast-models")
+    forecast_pretrained_config: Path | None = None
 
 
 def read_dotenv(path: Path) -> dict[str, str]:
@@ -122,6 +123,7 @@ def load_settings(environ: dict[str, str] | None = None, dotenv: Path | None = P
         token_key=env.get("TOKEN_ENCRYPTION_KEY", ""),
         evidence_sources_path=Path(env["EVIDENCE_SOURCES"]) if env.get("EVIDENCE_SOURCES") else None,
         forecast_models_path=Path(env.get("FORECAST_MODELS", "forecast-models")),
+        forecast_pretrained_config=Path(env["FORECAST_PRETRAINED_CONFIG"]) if env.get("FORECAST_PRETRAINED_CONFIG") else None,
         evidence_ca_files=split_list(env.get("EVIDENCE_CA_FILES", env.get("TINVEST_CA_FILES", ""))),
     )
 

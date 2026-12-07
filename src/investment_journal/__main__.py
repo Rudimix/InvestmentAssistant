@@ -21,6 +21,7 @@ from .portfolio_reports import PortfolioReportService
 from .report_scheduling import ReportScheduler
 from .evidence_service import EvidenceService
 from .evidence_sources import EvidenceHttpClient, source_registry
+from .forecast_engines import ForecastEngines
 
 
 def build_dispatcher(settings: Settings, connections: Connections,
@@ -29,8 +30,10 @@ def build_dispatcher(settings: Settings, connections: Connections,
     agent = None
     if llm is not None and settings.llm is not None:
         agent = InvestmentAgent(llm, settings.mcp.read_only_tools, settings.llm.max_steps)
-    dp = Dispatcher(connections=connections, agent=agent, reports=PortfolioReportService(
-        connections, llm, evidence=evidence, forecast_directory=settings.forecast_models_path))
+    dp = Dispatcher(
+        connections=connections, agent=agent, forecast_engines=ForecastEngines(settings.forecast_pretrained_config),
+        reports=PortfolioReportService(connections, llm, evidence=evidence, forecast_directory=settings.forecast_models_path),
+    )
     dp.include_router(create_router())
     return dp
 

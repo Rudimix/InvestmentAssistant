@@ -2,11 +2,12 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from math import exp, log
+from math import exp, isfinite, log
 
 import numpy as np
 
 from .daily_prices import daily_prices
+from .forecast_engines import CONTEXT_MONTHS, ForecastEngines
 from .forecast_training import months_later
 from .models import DailyObservation
 
@@ -22,8 +23,9 @@ class PriceForecastUnavailable(ValueError):
 @dataclass(frozen=True)
 class ScenarioPoint:
     day: date
-    low: float
-    high: float
+    low: float | None
+    central: float
+    high: float | None
 
 
 @dataclass(frozen=True)
@@ -64,9 +66,7 @@ def _monthly_closes(series: list[DailyObservation], as_of: datetime) -> list[tup
     return months
 
 
-def calculate_price_scenarios(
-    instrument: str, series: list[DailyObservation], months: int, as_of: datetime,
-) -> PriceScenarios:
+def _price_history(series: list[DailyObservation], months: int, as_of: datetime):
     if not 1 <= months <= MAX_FORECAST_MONTHS:
         raise ValueError("Горизонт должен быть от 1 до 12 месяцев")
     if not series:
@@ -78,26 +78,56 @@ def calculate_price_scenarios(
     currencies = {row.currency for row in series}
     if len(currencies) != 1 or not last.currency:
         raise PriceForecastUnavailable("В истории менялась валюта котировок")
+    if any(not isfinite(float(row.close)) or float(row.close) <= 0 for row in series):
+        raise PriceForecastUnavailable("В истории есть непригодная цена")
+    return origin, _monthly_closes(series, as_of)
 
-    history = _monthly_closes(series, as_of)
+
+def calculate_price_scenarios(
+    instrument: str, series: list[DailyObservation], months: int, as_of: datetime,
+) -> PriceScenarios:
+    origin, history = _price_history(series, months, as_of)
     samples = len(history) - months
     if samples < 24:
         raise PriceForecastUnavailable("Для выбранного горизонта нужно минимум 24 пары месячных закрытий без разрывов")
     log_prices = np.array([log(price) for _, price in history])
-    base = float(last.close)
-    scenarios = [ScenarioPoint(origin.date(), base, base)]
+    changes_by_month = []
     for step in range(1, months + 1):
         changes = log_prices[step:] - log_prices[:-step]
         low, center, high = np.quantile(changes, [0.1, 0.5, 0.9])
-        target = months_later(origin, step).date()
-        scenarios.append(ScenarioPoint(target, base * exp(low - center), base * exp(high - center)))
+        changes_by_month.append((low - center, 0, high - center))
+    return _result(instrument, series[-1], origin, history, changes_by_month, samples)
+
+
+def _result(instrument, last, origin, history, changes_by_month, samples) -> PriceScenarios:
+    base = float(last.close)
+    with_bounds = changes_by_month[0][0] is not None
+    scenarios = [ScenarioPoint(origin.date(), base if with_bounds else None, base, base if with_bounds else None)]
+    for step, changes in enumerate(changes_by_month, 1):
+        try:
+            low, central, high = (base * exp(value) if value is not None else None for value in changes)
+        except OverflowError as error:
+            raise PriceForecastUnavailable("Прогнозная цена выходит за допустимые числовые границы") from error
+        if any(not isfinite(price) or price <= 0 for price in (low, central, high) if price is not None):
+            raise PriceForecastUnavailable("Прогнозная цена непригодна")
+        scenarios.append(ScenarioPoint(months_later(origin, step).date(), low, central, high))
     recent = [(day, price) for day, price in history[-12:] if day < origin.date()]
     return PriceScenarios(instrument, last.currency, recent + [(origin.date(), base)], scenarios, samples)
 
 
-async def load_price_scenarios(market, ticker: str, months: int, as_of: datetime) -> PriceScenarios:
+async def load_price_scenarios(
+    market, ticker: str, months: int, as_of: datetime, model: str, engines: ForecastEngines,
+) -> PriceScenarios:
     instrument = await market.instrument_id(ticker)
     series, _, quality = await daily_prices(market, instrument, as_of - timedelta(days=1823), as_of)
     if quality:
         raise PriceForecastUnavailable("Т-Инвестиции вернули неполную или противоречивую историю")
-    return calculate_price_scenarios(instrument, series, months, as_of)
+    if model == "historical":
+        return calculate_price_scenarios(instrument, series, months, as_of)
+    origin, history = _price_history(series, months, as_of)
+    if len(history) < CONTEXT_MONTHS:
+        raise PriceForecastUnavailable(f"Модели нужно {CONTEXT_MONTHS} последовательных месячных закрытия")
+    anchor = log(history[-1][1])
+    log_prices = [log(price) - anchor for _, price in history[-CONTEXT_MONTHS:]]
+    changes = await engines.predict(model, log_prices, months)
+    return _result(instrument, series[-1], origin, history, changes, CONTEXT_MONTHS)
