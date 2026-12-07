@@ -36,6 +36,9 @@ investment-assistant = "investment_journal.__main__:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+investment_journal = ["templates/*.html"]
+
 # Пороги проверок дизайна pylint — аналог правил CA1501/CA150x анализаторов .NET.
 [tool.pylint.design]
 max-parents = 5        # R0901 too-many-ancestors   ≈ CA1501 (глубина наследования)

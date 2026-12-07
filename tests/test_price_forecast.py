@@ -1,11 +1,13 @@
 import io
+import json
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
-from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
+from aiogram.methods import AnswerCallbackQuery, SendDocument, SendMessage, SendPhoto
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from PIL import Image
 
@@ -15,12 +17,18 @@ from investment_journal.bot import COMMANDS
 from investment_journal.config import load_settings
 from investment_journal.forecast_chart import forecast_chart
 from investment_journal.forecast_engines import MODEL_NAMES, ForecastModelError, _validate
+from investment_journal.forecast_interactive import interactive_forecast
 from investment_journal.forecast_training import months_later
 from investment_journal.models import DailyObservation
 from investment_journal.price_forecast import PriceForecastUnavailable, calculate_price_scenarios
 
 
 AT = datetime(2026, 12, 4, tzinfo=timezone.utc)
+
+
+def embedded_data(html):
+    return json.loads(html.decode("utf-8").split('id="forecast-data" type="application/json">', 1)[1]
+                      .split("</script>", 1)[0])
 
 
 def observations(as_of):
@@ -62,6 +70,20 @@ class PriceForecastTests(unittest.TestCase):
         for output in ([[.4, .1, .3]], [[0, float("inf"), .5]], [[None, .1, None]], []):
             with self.assertRaises((ValueError, TypeError)):
                 _validate(output, 1, True)
+
+    def test_interactive_document_uses_the_same_series_and_escapes_markup(self):
+        result = calculate_price_scenarios("SBER_TQBR", observations(AT), 6, AT)
+        document = interactive_forecast(result, "Исторический диапазон")
+        payload = embedded_data(document)
+        self.assertEqual(payload["history"], [[day.isoformat(), price] for day, price in result.history])
+        self.assertEqual(payload["scenarios"], [
+            [point.day.isoformat(), point.central, point.low, point.high] for point in result.scenarios
+        ])
+        self.assertEqual(payload["currency"], "RUB")
+        injected = "</script><script>unexpected()</script>"
+        escaped = interactive_forecast(replace(result, instrument=injected), "Исторический диапазон")
+        self.assertNotIn(injected.encode(), escaped)
+        self.assertEqual(embedded_data(escaped)["instrument"], injected)
 
 
 class ForecastTool(FakeToolClient):
@@ -129,24 +151,31 @@ class ForecastDispatcherTests(unittest.IsolatedAsyncioTestCase):
             models = [row[0] for row in sent[-1].reply_markup.inline_keyboard]
             self.assertEqual([item.text for item in models], [MODEL_NAMES[key] for key in ("historical", "chronos2", "ttm")])
             await click(models[1])
-            self.assertIsInstance(sent[-2], AnswerCallbackQuery)
-            self.assertIsInstance(sent[-1], SendPhoto)
-            self.assertIn("прогноз на 6 мес.", sent[-1].caption)
-            self.assertIn("Сценарный диапазон", sent[-1].caption)
-            self.assertIn("Chronos-2", sent[-1].caption)
+            self.assertIsInstance(sent[-3], AnswerCallbackQuery)
+            self.assertIsInstance(sent[-2], SendPhoto)
+            self.assertIsInstance(sent[-1], SendDocument)
+            self.assertIn("прогноз на 6 мес.", sent[-2].caption)
+            self.assertIn("Сценарный диапазон", sent[-2].caption)
+            self.assertIn("Chronos-2", sent[-2].caption)
+            self.assertEqual(sent[-1].document.filename, "forecast-SBER_TQBR-6m-chronos2.html")
+            model_data = embedded_data(sent[-1].document.data)
+            self.assertEqual(model_data["model"], "Chronos-2")
+            self.assertIsNotNone(model_data["scenarios"][-1][2])
             self.assertEqual(infer.await_args.args[0], "chronos2")
             self.assertEqual(len(infer.await_args.args[1]), 52)
             self.assertEqual(infer.await_args.args[2], 6)
-            point = await send("/forecast SBER 3 ttm")
-            self.assertIn("TinyTimeMixer R2.1", point.caption)
-            self.assertNotIn("Сценарный диапазон", point.caption)
+            await send("/forecast SBER 3 ttm")
+            self.assertIn("TinyTimeMixer R2.1", sent[-2].caption)
+            self.assertNotIn("Сценарный диапазон", sent[-2].caption)
+            self.assertEqual(embedded_data(sent[-1].document.data)["scenarios"][-1][2:], [None, None])
             failure = await send("/forecast SBER 6 chronos2")
             self.assertIn("Расчёт недоступен", failure.text)
             self.assertEqual(failure.reply_markup.inline_keyboard[0][0].callback_data, models[0].callback_data)
             self.assertIn("Модель сейчас недоступна", (await send("/forecast SBER 6 timesfm25")).text)
-            historical = await send("/forecast SBER 12")
-            self.assertIsInstance(historical, SendPhoto)
-            self.assertIn("Исторический диапазон", historical.caption)
+            await send("/forecast SBER 12")
+            self.assertIsInstance(sent[-2], SendPhoto)
+            self.assertIsInstance(sent[-1], SendDocument)
+            self.assertIn("Исторический диапазон", sent[-2].caption)
             self.assertEqual(infer.await_count, 3)
             self.assertIn("от 1 до 12", (await send("/forecast SBER 13")).text)
             self.assertIn("не найден", (await send("/forecast MISSING 6")).text)

@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+  <title>График прогноза цены</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #fff; --ink: #172941; --muted: #526379; --grid: #dce5ef;
+      --actual: #215d9c; --forecast: #a34d1c; --band: #fbe8d6;
+      --surface: #f5f8fc; --focus: #1d5e9d;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #142031; --ink: #eef4fc; --muted: #b6c6d9; --grid: #374b63;
+        --actual: #91c6ff; --forecast: #ffc08b; --band: #654536;
+        --surface: #1e2d41; --focus: #91c6ff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--paper); color: var(--ink);
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    main { max-width: 930px; margin-inline: auto; padding: 28px clamp(14px, 4vw, 36px); }
+    h1 { font-size: clamp(24px, 4vw, 40px); line-height: 1.15; margin: 0; overflow-wrap: anywhere; }
+    p { margin: 0; }
+    .meta { color: var(--muted); margin-block: 6px 20px; }
+    .summary, .legend, .controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px;
+    }
+    .summary { margin: 0; padding: 12px 16px; background: var(--surface); border-radius: 12px; }
+    .summary dt { color: var(--muted); font-size: .79rem; }
+    .summary dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+    figure { margin: 16px 0; }
+    #chart { display: block; width: 100%; height: 308px; touch-action: pan-y; }
+    .axis { fill: var(--muted); font-size: 12px; }
+    .grid { stroke: var(--grid); stroke-width: 1; }
+    .origin { stroke: var(--grid); stroke-width: 1.5; stroke-dasharray: 4 4; }
+    .actual { fill: none; stroke: var(--actual); stroke-width: 2.7; stroke-linejoin: round; }
+    .forecast { fill: none; stroke: var(--forecast); stroke-width: 2.7; stroke-linejoin: round; }
+    .band { fill: var(--band); }
+    .cursor { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+    .dot { stroke: var(--paper); stroke-width: 2; }
+    .legend { font-size: .82rem; color: var(--muted); margin-block: 4px 12px; }
+    .legend span { display: inline-flex; align-items: center; gap: 7px; }
+    .legend [hidden] { display: none; }
+    .key { width: 17px; height: 3px; background: var(--actual); }
+    .key-forecast { background: var(--forecast); }
+    .key-band { height: 10px; background: var(--band); }
+    .controls { align-items: end; }
+    .slider { flex: 1 1 230px; }
+    .slider input { display: block; width: 100%; margin: 3px 0 0; height: 32px; }
+    input { accent-color: var(--focus); }
+    input:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+    .toggle { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; }
+    .notes { font-size: .82rem; color: var(--muted); margin-top: 20px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1 id="heading">График прогноза цены</h1>
+  <p class="meta" id="meta"></p>
+  <dl class="summary" aria-live="polite">
+    <div><dt>Дата</dt><dd id="selected-date"></dd></div>
+    <div><dt id="selected-kind">Цена</dt><dd id="selected-price"></dd></div>
+    <div id="selected-range" hidden><dt>Сценарный диапазон</dt><dd id="bounds"></dd></div>
+  </dl>
+  <figure>
+    <svg id="chart" role="img" aria-label="История и прогноз цены"></svg>
+    <figcaption class="legend">
+      <span><i class="key" aria-hidden="true"></i> Цена закрытия</span>
+      <span><i class="key key-forecast" aria-hidden="true"></i> Прогноз</span>
+      <span id="legend-range" hidden><i class="key key-band" aria-hidden="true"></i> P10–P90</span>
+    </figcaption>
+  </figure>
+  <div class="controls">
+    <label class="slider" for="date-index">Дата на графике
+      <input id="date-index" type="range" min="0" step="1">
+    </label>
+    <label class="toggle"><input id="only-forecast" type="checkbox"> Показать период прогноза</label>
+  </div>
+  <p class="notes">Котировки Т-Инвестиций. Цена без учёта дивидендов. Диапазон P10–P90, если он рассчитан, не калиброван по вероятности.</p>
+  <noscript>Для просмотра графика откройте файл в браузере с JavaScript.</noscript>
+</main>
+<script id="forecast-data" type="application/json">__FORECAST_PAYLOAD__</script>
+<script>
+(() => {
+  const byId = id => document.getElementById(id);
+  const data = JSON.parse(byId("forecast-data").textContent);
+  const chart = byId("chart");
+  const slider = byId("date-index");
+  const zoom = byId("only-forecast");
+  const numbers = new Intl.NumberFormat("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const ticks = new Intl.NumberFormat("ru-RU", {notation: "compact", maximumFractionDigits: 2});
+  const dates = new Intl.DateTimeFormat("ru-RU", {day: "numeric", month: "short", year: "numeric", timeZone: "UTC"});
+  const tickDates = new Intl.DateTimeFormat("ru-RU", {month: "short", year: "2-digit", timeZone: "UTC"});
+  const formatPrice = price => numbers.format(price) + " " + data.currency;
+  const actual = data.history.map(([date, price]) => ({time: Date.parse(date), price, actual: true}));
+  const forecast = data.scenarios.map(([date, price, low, high]) => ({time: Date.parse(date), price, low, high}));
+  const points = [...actual, ...forecast.slice(1)];
+  const origin = actual.length - 1;
+  const last = points.length - 1;
+  const withRange = forecast.at(-1).low !== null;
+  let graph;
+  let current = last;
+
+  byId("heading").textContent = "Прогноз цены · " + data.instrument;
+  byId("meta").textContent = data.model + " · " + (forecast.length - 1) +
+    " мес. · до " + dates.format(points[last].time);
+  byId("legend-range").hidden = !withRange;
+  slider.max = last;
+  slider.value = current;
+
+  function mark(tag, attributes = {}, value) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, attribute] of Object.entries(attributes)) node.setAttribute(key, attribute);
+    if (value !== undefined) node.textContent = value;
+    chart.append(node);
+    return node;
+  }
+
+  function select(index) {
+    current = Math.max(Number(slider.min), Math.min(last, index));
+    slider.value = current;
+    const point = points[current];
+    const hasRange = point.low != null;
+    const date = dates.format(point.time);
+    const price = formatPrice(point.price);
+    const kind = point.actual ? "Цена закрытия" : "Прогнозная цена";
+    byId("selected-date").textContent = date;
+    byId("selected-kind").textContent = kind;
+    byId("selected-price").textContent = price;
+    byId("selected-range").hidden = !hasRange;
+    byId("bounds").textContent = hasRange ? numbers.format(point.low) + " – " + formatPrice(point.high) : "";
+    slider.setAttribute("aria-valuetext", date + ", " + kind + " " + price);
+    if (graph) {
+      const position = graph.x(point.time);
+      graph.guide.setAttribute("x1", position);
+      graph.guide.setAttribute("x2", position);
+      graph.dot.setAttribute("cx", position);
+      graph.dot.setAttribute("cy", graph.y(point.price));
+      graph.dot.setAttribute("fill", point.actual ? "var(--actual)" : "var(--forecast)");
+    }
+  }
+
+  function draw() {
+    const {width, height} = chart.getBoundingClientRect();
+    if (!width || !height) return;
+    slider.min = zoom.checked ? origin : 0;
+    const visible = points.slice(Number(slider.min));
+    const start = visible[0].time;
+    const end = visible.at(-1).time;
+    const allPrices = visible.flatMap(point => [point.price, point.low, point.high].filter(price => price != null));
+    const min = Math.min(...allPrices);
+    const max = Math.max(...allPrices);
+    const pad = Math.max(max - min, max * .06) * .10;
+    const minimum = Math.max(0, min - pad);
+    const maximum = max + pad;
+    const left = 54, right = width - 18, top = 23, bottom = height - 33;
+    const x = time => left + (time - start) / (end - start) * (right - left);
+    const y = price => bottom - (price - minimum) / (maximum - minimum) * (bottom - top);
+    const coords = (rows, getPrice) => rows.map(point => x(point.time) + "," + y(getPrice(point))).join(" ");
+    const line = (attrs, css) => mark("line", {...attrs, class: css});
+    chart.setAttribute("viewBox", [0, 0, width, height].join(" "));
+    chart.replaceChildren();
+    mark("text", {class: "axis", x: left, y: 13}, "Цена, " + data.currency);
+    for (let i = 0; i <= 4; i++) {
+      const price = minimum + (maximum - minimum) * i / 4;
+      const yy = y(price);
+      line({x1: left, x2: right, y1: yy, y2: yy}, "grid");
+      mark("text", {class: "axis", x: left - 7, y: yy + 4, "text-anchor": "end"}, ticks.format(price));
+    }
+    const slots = width < 440 ? 3 : 5;
+    const tickIndices = new Set(Array.from({length: slots}, (_, i) => Math.round(i * (visible.length - 1) / (slots - 1))));
+    for (const index of tickIndices) {
+      const time = visible[index].time;
+      const anchor = index === 0 ? "start" : index === visible.length - 1 ? "end" : "middle";
+      mark("text", {class: "axis", x: x(time), y: height - 9, "text-anchor": anchor}, tickDates.format(time));
+    }
+    const originX = x(points[origin].time);
+    line({x1: originX, x2: originX, y1: top, y2: bottom}, "origin");
+    if (withRange) {
+      const upper = coords(forecast, point => point.high);
+      const lower = coords([...forecast].reverse(), point => point.low);
+      mark("polygon", {class: "band", points: upper + " " + lower});
+    }
+    if (!zoom.checked) mark("polyline", {class: "actual", points: coords(actual, point => point.price)});
+    mark("polyline", {class: "forecast", points: coords(forecast, point => point.price)});
+    const guide = line({y1: top, y2: bottom}, "cursor");
+    const dot = mark("circle", {class: "dot", r: 5});
+    graph = {x, y, guide, dot};
+    select(current);
+  }
+
+  function selectFromPointer(event) {
+    if (!graph) return;
+    const offset = event.clientX - chart.getBoundingClientRect().left;
+    let nearest = Number(slider.min);
+    for (let i = nearest + 1; i <= last; i++) {
+      const distance = Math.abs(graph.x(points[i].time) - offset);
+      if (distance < Math.abs(graph.x(points[nearest].time) - offset)) nearest = i;
+    }
+    if (nearest !== current) select(nearest);
+  }
+
+  slider.addEventListener("input", () => select(Number(slider.value)));
+  zoom.addEventListener("change", draw);
+  chart.addEventListener("pointermove", event => {
+    if (event.pointerType === "mouse") selectFromPointer(event);
+  });
+  chart.addEventListener("click", selectFromPointer);
+  new ResizeObserver(draw).observe(chart);
+  draw();
+})();
+</script>
+</body>
+</html>

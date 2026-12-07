@@ -12,6 +12,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 from .connections import Connections, NotConnected, looks_like_token
 from .forecast_chart import forecast_chart
 from .forecast_engines import MODEL_NAMES, ForecastEngines, ForecastModelError
+from .forecast_interactive import interactive_forecast
 from .mcp_client import ToolError
 from .price_forecast import MAX_FORECAST_MONTHS, METHODOLOGY, PriceForecastUnavailable, PriceScenarios, load_price_scenarios
 
@@ -66,9 +67,14 @@ async def _send_forecast(
         await message.answer(f"{ticker}. {error}.", reply_markup=_models_keyboard(ticker, months, engines))
         return
 
+    html = interactive_forecast(result, MODEL_NAMES[model])
     await message.answer_photo(
         BufferedInputFile(forecast_chart(result), filename=f"forecast-{result.instrument}.png"),
         caption=_caption(result, months, model),
+    )
+    await message.answer_document(
+        BufferedInputFile(html, filename=f"forecast-{result.instrument}-{months}m-{model}.html"),
+        caption="Интерактивный график. Скачайте вложение и откройте его в браузере.",
     )
 
 
