@@ -1,0 +1,118 @@
+import io
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
+
+from aiogram import Bot
+from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from PIL import Image
+
+from _support import FakeToolClient, make_connections
+from investment_journal.__main__ import build_dispatcher
+from investment_journal.bot import COMMANDS
+from investment_journal.config import load_settings
+from investment_journal.forecast_chart import forecast_chart
+from investment_journal.forecast_training import months_later
+from investment_journal.models import DailyObservation
+from investment_journal.price_forecast import PriceForecastUnavailable, calculate_price_scenarios
+
+
+AT = datetime(2026, 12, 4, tzinfo=timezone.utc)
+
+
+def observations(as_of):
+    month = as_of.replace(day=1)
+    closes = {
+        (months_later(month, -offset) - timedelta(days=1)).date(): 100 + (offset % 11) * 2
+        for offset in range(43)
+    }
+    closes[(as_of - timedelta(days=2)).date()] = 123
+    return [
+        DailyObservation(day.isoformat(), datetime.combine(day, datetime.min.time(), timezone.utc)
+                         + timedelta(days=2), close, 10, "rub")
+        for day, close in sorted(closes.items())
+    ]
+
+
+class PriceForecastTests(unittest.TestCase):
+    def test_calendar_horizon_scenario_bounds_and_rendering(self):
+        result = calculate_price_scenarios("SBER_TQBR", observations(AT), 6, AT)
+        self.assertEqual(len(result.scenarios), 7)
+        self.assertEqual(result.scenarios[-1].day.isoformat(), "2027-06-02")
+        self.assertEqual(result.base, 123)
+        self.assertGreaterEqual(result.samples, 24)
+        for point in result.scenarios:
+            self.assertLessEqual(point.low, result.base)
+            self.assertGreaterEqual(point.high, result.base)
+        with Image.open(io.BytesIO(forecast_chart(result))) as image:
+            self.assertEqual(image.format, "PNG")
+            image.verify()
+
+    def test_stale_short_and_discontinuous_history(self):
+        series = observations(AT)
+        for sample in (series[-10:], series[:-1][:35], series[:30] + series[31:]):
+            with self.assertRaises(PriceForecastUnavailable):
+                calculate_price_scenarios("SBER_TQBR", sample, 12, AT)
+
+
+class ForecastTool(FakeToolClient):
+    async def list_tools(self):
+        return [
+            {"name": "invest_get_candles", "input_schema": {
+                "properties": dict.fromkeys(("instrumentId", "interval", "from", "to", "limit"), {}),
+            }},
+        ]
+
+    def _invest_get_candles(self, args):
+        return {"priceCurrency": "rub", "candles": [
+            {"isComplete": True, "time": row.day, "close": str(row.close), "volume": str(row.volume)}
+            for row in observations(datetime.now(timezone.utc))
+        ]}
+
+
+class ForecastDispatcherTests(unittest.IsolatedAsyncioTestCase):
+    async def test_menu_ticker_callback_and_validation(self):
+        self.assertIn("forecast", dict(COMMANDS))
+        connections = make_connections(ForecastTool())
+        self.addCleanup(connections.repo.close)
+        settings = load_settings({"TELEGRAM_BOT_TOKEN": "42:TEST"}, dotenv=None)
+        dispatcher = build_dispatcher(settings, connections)
+        bot = Bot("42:TEST")
+        self.addAsyncCleanup(bot.session.close)
+        chat = Chat(id=7, type="private")
+        user = User(id=chat.id, is_bot=False, first_name="User")
+        sent = []
+
+        async def record(method, **kwargs):
+            sent.append(method)
+            return True
+
+        async def send(text):
+            message = Message(message_id=1, date=AT, chat=chat, from_user=user, text=text)
+            await dispatcher.feed_update(bot, Update(update_id=1, message=message))
+            return sent[-1]
+
+        with patch.object(Bot, "__call__", AsyncMock(side_effect=record)):
+            self.assertIn("/forecast", (await send("/start")).text)
+            self.assertIn("Введите тикер", (await send("/forecast")).text)
+            choices = (await send("sber")).reply_markup.inline_keyboard
+            self.assertEqual(sum(map(len, choices)), 12)
+            button = choices[1][1]
+            self.assertEqual(button.text, "6 мес.")
+            stored = Message(message_id=2, date=AT, chat=chat, text="Горизонт")
+            callback = CallbackQuery(id="callback", from_user=user, chat_instance="test", message=stored,
+                                     data=button.callback_data)
+            await dispatcher.feed_update(bot, Update(update_id=2, callback_query=callback))
+            self.assertIsInstance(sent[-2], AnswerCallbackQuery)
+            self.assertIsInstance(sent[-1], SendPhoto)
+            self.assertIn("прогноз на 6 мес.", sent[-1].caption)
+            self.assertIn("Сценарный диапазон", sent[-1].caption)
+            self.assertIsInstance(await send("/forecast SBER 12"), SendPhoto)
+            self.assertIn("от 1 до 12", (await send("/forecast SBER 13")).text)
+            self.assertIn("не найден", (await send("/forecast MISSING 6")).text)
+            await send("/forecast")
+            self.assertIn("Отменено", (await send("/cancel")).text)
+            self.assertIsInstance(await send("новый запрос"), SendMessage)
+            connections.disconnect(chat.id)
+            self.assertIn("/connect", (await send("/forecast SBER 6")).text)

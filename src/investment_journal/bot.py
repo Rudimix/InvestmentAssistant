@@ -21,6 +21,7 @@ from .investor_profile import register_profile_handlers
 from .advice_ui import advice_links, register_advice_handlers
 from .stock_ui import register_stock_handlers
 from .forecast_observation import refresh_forecast, observation_lines
+from .forecast_ui import register_forecast_handlers
 from .connections import Connections, NotConnected, looks_like_token
 from .formatting import (format_accounts, format_journal, format_portfolio, format_review, format_reviews,
                          format_stats)
@@ -41,6 +42,7 @@ HELP = (
     "/disconnect — удалить токен из бота\n\n"
     "/price ТИКЕР — последняя цена\n"
     "/stats ТИКЕР [интервал] [свечей] — статистика по свечам (интервалы: 1m 5m 15m 1h 4h 1d 1w)\n"
+    "/forecast [ТИКЕР] [месяцы] — прогноз цены с графиком на 1–12 месяцев\n"
     "/portfolio — портфель выбранного счёта\n"
     "/analysis — аналитический отчёт по выбранному счёту\n"
     "/analysis период — выбрать даты и часовой пояс\n"
@@ -74,6 +76,7 @@ TOKEN_IN_CHAT = ("Похоже, вы прислали токен T-Invest API. �
 #: Меню команд в Telegram (кнопка «/» в поле ввода).
 COMMANDS = (
     ("connect", "Подключить токен T-Invest API"),
+    ("forecast", "Прогноз цены по тикеру на 1–12 месяцев"),
     ("portfolio", "Портфель выбранного счёта"),
     ("analysis", "Аналитический отчёт по портфелю"),
     ("profile", "Цели и ограничения портфеля"),
@@ -498,6 +501,7 @@ def create_router() -> Router:
         router.message.register(handler, *filters)
     register_schedule_handlers(router)
     register_analysis_handlers(router)
+    register_forecast_handlers(router)
     fallback, filters = HANDLERS[-1]
     router.message.register(fallback, *filters)
     router.errors.register(on_not_connected, ExceptionTypeFilter(NotConnected))
