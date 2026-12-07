@@ -11,6 +11,7 @@ from aiogram.types import Chat, Message, Update, User
 
 from _support import TEST_TOKEN, FakeToolClient, make_connections
 from investment_journal.__main__ import build_dispatcher
+from investment_journal.bot import COMMANDS
 from investment_journal.config import load_settings
 from investment_journal.llm import ChatCompletionsClient, InvestmentAgent
 
@@ -60,11 +61,11 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_idea_flow(self):
         self.assertIn("/connect", await self.send("/start"))
-        self.assertIn("подключите", await self.send("/price SiZ6"))
+        self.assertIn("подключите", await self.send("/stats SiZ6"))
         self.assertIn("Только чтение", await self.send("/connect"))
         self.assertIn("Токен подключён", await self.send(TEST_TOKEN))
         self.assertEqual(len(self.deleted), 1)
-        self.assertEqual(await self.send("/price SiZ6"), "SIZ6: 90000")
+        self.assertIn("SIZ6", await self.send("/stats SiZ6"))
         await self.send("/idea")
         await self.send("buy")
         await self.send("SiZ6")
@@ -72,6 +73,11 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.tools.prices["SIZ6"] = 93000.0
         self.assertIn("подтверждается 1", await self.send("/review"))
         self.assertIn("не настроен", await self.send("какой у меня портфель?"))
+
+    async def test_price_is_absent_from_menu_and_help(self):
+        self.assertNotIn("price", dict(COMMANDS))
+        self.assertNotIn("/price", await self.send("/help"))
+        self.assertIn("Неизвестная команда", await self.send("/price SBER"))
 
     async def test_group_chats_are_ignored(self):
         await self.dp.feed_update(self.bot, update("/start", Chat(id=-100, type="group")))

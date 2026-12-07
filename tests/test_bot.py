@@ -1,6 +1,7 @@
 """Обработчики Telegram-бота на заглушках Message/FSMContext."""
 
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -8,16 +9,20 @@ from aiogram.filters import CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from PIL import Image
 
 from _support import TEST_TOKEN, FakeToolClient, make_connections
 from investment_journal import bot
+from investment_journal.candle_chart import candle_chart
 from investment_journal.connections import NotConnected
 from investment_journal.llm import LlmError
+from investment_journal.models import Candle
 from test_portfolio_reports import VisibleHtml
 
 
 def message(text: str = "", chat_id: int = 7):
-    return SimpleNamespace(text=text, chat=SimpleNamespace(id=chat_id), answer=AsyncMock(), delete=AsyncMock())
+    return SimpleNamespace(text=text, chat=SimpleNamespace(id=chat_id), answer=AsyncMock(), delete=AsyncMock(),
+                           answer_photo=AsyncMock())
 
 
 def command(args: str | None):
@@ -39,6 +44,12 @@ class ParseStatsArgsTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 bot.parse_stats_args(args)
 
+    def test_flat_price_and_zero_volume_with_500_candles(self):
+        candle = Candle("2026-11-06T08:30:00Z", 280, 280, 280, 280, 0)
+        with Image.open(BytesIO(candle_chart("SBER", "1m", [candle] * 500, 280))) as image:
+            self.assertEqual(image.format, "PNG")
+            image.verify()
+
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -55,17 +66,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await bot.cmd_start(msg, self.connections)
         self.assertIn(bot.NOT_CONNECTED, last_answer(msg))
 
-    async def test_price(self):
-        msg = message()
-        await bot.cmd_price(msg, command("siz6"), self.connections)
-        self.assertEqual(last_answer(msg), "SIZ6: 90000")
-
-    async def test_price_errors(self):
-        msg = message()
-        await bot.cmd_price(msg, command(None), self.connections)
-        self.assertIn("Укажите тикер", last_answer(msg))
-        await bot.cmd_price(msg, command("SBER"), self.connections)
-        self.assertIn("Не удалось", last_answer(msg))
+    async def test_removed_price_command_does_not_call_llm(self):
+        msg = message("/price SBER")
+        agent = SimpleNamespace(ask=AsyncMock())
+        await bot.free_text(msg, self.connections, agent)
+        self.assertIn("Неизвестная команда", last_answer(msg))
+        agent.ask.assert_not_awaited()
 
     async def test_stats(self):
         msg = message()
@@ -74,6 +80,23 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         visible.feed(last_answer(msg))
         self.assertIn("Тренд: восходящий", visible.text)
         self.assertEqual(msg.answer.await_args.kwargs["parse_mode"], "HTML")
+        chart_file = msg.answer_photo.await_args.args[0]
+        self.assertIn("SIZ6", msg.answer_photo.await_args.kwargs["caption"])
+        self.assertEqual([name for name, _ in self.tools.calls].count("invest_get_candles"), 1)
+        with Image.open(BytesIO(chart_file.data)) as image:
+            self.assertEqual(image.format, "PNG")
+            image.verify()
+
+    async def test_stats_keeps_summary_when_ohlc_is_invalid(self):
+        self.tools._invest_get_candles = lambda args: {
+            "candles": [{"time": f"2026-11-0{index}", "open": 4, "high": 2, "low": 1, "close": 3}
+                        for index in (1, 2)],
+        }
+        msg = message()
+        await bot.cmd_stats(msg, command("SiZ6"), self.connections)
+        self.assertIn("SMA", msg.answer.await_args_list[0].args[0])
+        self.assertIn("график недоступен", last_answer(msg))
+        msg.answer_photo.assert_not_awaited()
 
     async def test_stats_validation(self):
         cases = {
@@ -98,6 +121,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         msg = message()
         await bot.cmd_stats(msg, command("SiZ6"), self.connections)
         self.assertIn("Недостаточно", last_answer(msg))
+        msg.answer_photo.assert_not_awaited()
 
     async def test_portfolio(self):
         msg = message()
@@ -201,7 +225,7 @@ class ConnectTests(unittest.IsolatedAsyncioTestCase):
         self.state = FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=1, chat_id=7, user_id=7))
 
     async def test_commands_need_token(self):
-        for call in (bot.cmd_price(message(), command("SBER"), self.connections),
+        for call in (bot.cmd_stats(message(), command("SBER"), self.connections),
                      bot.cmd_portfolio(message(), self.connections),
                      bot.cmd_review(message(), self.connections),
                      bot.cmd_idea(message(), self.state, self.connections)):
@@ -223,8 +247,9 @@ class ConnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.connections.is_connected(7))
 
         msg = message()
-        await bot.cmd_price(msg, command("SiZ6"), self.connections)
-        self.assertEqual(last_answer(msg), "SIZ6: 90000")
+        await bot.cmd_stats(msg, command("SiZ6"), self.connections)
+        self.assertIn("SIZ6", last_answer(msg))
+        msg.answer_photo.assert_awaited_once()
 
     async def test_read_only_token_has_no_warning(self):
         self.tools.accounts[0]["accessLevel"] = "ACCOUNT_ACCESS_LEVEL_READ_ONLY"

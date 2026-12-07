@@ -13,9 +13,12 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart, ExceptionTypeFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ErrorEvent, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import (
+    BufferedInputFile, ErrorEvent, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+)
 
 from .analytics import candle_stats
+from .candle_chart import candle_chart
 from .analysis_ui import register_analysis_handlers, start_period
 from .investor_profile import register_profile_handlers
 from .advice_ui import advice_links, register_advice_handlers
@@ -40,8 +43,7 @@ HELP = (
     "/connect — подключить свой токен T-Invest API\n"
     "/accounts — счета; /account НОМЕР — выбрать счёт для /portfolio\n"
     "/disconnect — удалить токен из бота\n\n"
-    "/price ТИКЕР — последняя цена\n"
-    "/stats ТИКЕР [интервал] [свечей] — статистика по свечам (интервалы: 1m 5m 15m 1h 4h 1d 1w)\n"
+    "/stats ТИКЕР [интервал] [свечей] — статистика и график (интервалы: 1m 5m 15m 1h 4h 1d 1w)\n"
     "/forecast [ТИКЕР] [месяцы] [модель] — прогноз цены с графиком на 1–12 месяцев\n"
     "/portfolio — портфель выбранного счёта\n"
     "/analysis — аналитический отчёт по выбранному счёту\n"
@@ -83,8 +85,7 @@ COMMANDS = (
     ("advice", "Предложения и их основания"),
     ("stocks", "Подбор акций российского бизнеса"),
     ("schedule", "Настроить автоматические отчёты"),
-    ("price", "Последняя цена: /price SBER"),
-    ("stats", "Статистика по свечам: /stats SBER 1d 30"),
+    ("stats", "Статистика и график свечей: /stats SBER 1d 30"),
     ("idea", "Записать гипотезу"),
     ("review", "Проверить открытые гипотезы"),
     ("journal", "Журнал гипотез"),
@@ -215,20 +216,6 @@ async def cmd_account(message: Message, command: CommandObject, connections: Con
     await message.answer(text)
 
 
-async def cmd_price(message: Message, command: CommandObject, connections: Connections) -> None:
-    if not command.args:
-        await message.answer("Укажите тикер: /price SBER")
-        return
-    ticker = command.args.split()[0].upper()
-    try:
-        async with connections.market(message.chat.id) as market:
-            price = await market.last_price(ticker)
-    except ToolError as exc:
-        await message.answer(f"Не удалось получить цену {ticker}: {exc}")
-        return
-    await message.answer(f"{ticker}: {price:g}")
-
-
 def parse_stats_args(args: str | None) -> tuple[str, str, int]:
     """``"SiZ6 1h 50"`` → ``("SIZ6", "1h", 50)``; интервал и число свечей необязательны."""
     parts = (args or "").split()
@@ -257,7 +244,17 @@ async def cmd_stats(message: Message, command: CommandObject, connections: Conne
     if len(candles) < 2:
         await message.answer(f"Недостаточно свечей по {ticker}")
         return
-    await answer_formatted(message, format_stats(ticker, interval, candle_stats(candles), len(candles)))
+    stats = candle_stats(candles)
+    await answer_formatted(message, format_stats(ticker, interval, stats, len(candles)))
+    try:
+        plot = candle_chart(ticker, interval, candles, stats.sma)
+    except ValueError:
+        await message.answer("Свечной график недоступен: получены непригодные цены или объёмы.")
+        return
+    await message.answer_photo(
+        BufferedInputFile(plot, filename="candles.png"),
+        caption=f"{ticker} · {interval} · свечи и объёмы",
+    )
 
 
 async def cmd_portfolio(message: Message, connections: Connections) -> None:
@@ -442,6 +439,9 @@ async def free_text(message: Message, connections: Connections, agent: Investmen
         await delete_quietly(message)
         await message.answer(TOKEN_IN_CHAT)
         return
+    if message.text.startswith("/"):
+        await message.answer("Неизвестная команда. Список команд — /help.")
+        return
     if agent is None:
         await message.answer("Свободный диалог не настроен (нет LLM_API_KEY / LLM_BASE_URL).\n\n" + HELP)
         return
@@ -470,7 +470,6 @@ HANDLERS = (
     (cmd_disconnect, (Command("disconnect"),)),
     (cmd_accounts, (Command("accounts"),)),
     (cmd_account, (Command("account"),)),
-    (cmd_price, (Command("price"),)),
     (cmd_stats, (Command("stats"),)),
     (cmd_portfolio, (Command("portfolio"),)),
     (cmd_analysis, (Command("analysis"),)),
