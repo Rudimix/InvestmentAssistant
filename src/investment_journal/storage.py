@@ -895,6 +895,14 @@ class JournalRepository:
                                (user_id,)).fetchone()
         return dict(row) if row else None
 
+    def last_analysis_run(self, user_id: int, account_id: str) -> dict | None:
+        row = self._db.execute(
+            "SELECT state, profile_revision, manifest, payload FROM report_runs "
+            "WHERE user_id=? AND account_id=? AND report_kind='analysis' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (user_id, account_id),
+        ).fetchone()
+        return dict(row) if row else None
+
     def claim_run(self, user_id: int, run_id: str, owner: str, now: datetime, seconds: int = 180) -> bool:
         with self._transaction():
             row = self.get_run(user_id, run_id)

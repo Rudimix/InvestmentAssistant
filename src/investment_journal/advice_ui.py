@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from .advice_formatting import EFFECT_LABELS
 from .formatting import money
-from .investor_profile import profile_description
+from .investor_profile import PROFILE_CONFIRM_KEYBOARD, ProfileForm, profile_description
 from .models import decimal_value
 from .message_formatting import message_parts
 
@@ -51,7 +51,44 @@ async def show_advice(message: Message, connections, proposal):
         await message.answer(text, parse_mode="HTML", reply_markup=markup if index == len(parts)-1 else None)
 
 
-async def cmd_advice(message: Message, command: CommandObject, connections):
+def _analysis_status(run: dict | None, revision: int) -> str:
+    if run is None or run["profile_revision"] != revision:
+        return "Анализа с этой версией профиля для выбранного счёта ещё нет. Запустите /analysis."
+    sections = json.loads(run["manifest"]).get("sections", ["analysis", "advice"])
+    if "advice" not in sections:
+        return "Последний отчёт был запрошен без раздела предложений. Для анализа с предложениями отправьте /analysis."
+    state = run["state"]
+    if state in {"queued", "running", "retry"}:
+        return "Анализ уже запрошен. Предложения появятся в истории после полной доставки отчёта, если расчёт их сформирует."
+    if state == "delivery_unknown":
+        return "Полную доставку последнего анализа подтвердить не удалось. Можно повторить /analysis."
+    if state != "delivered":
+        return "Последний анализ не завершился. Можно повторить /analysis."
+    result = (json.loads(run["payload"] or "{}").get("advice") or {}).get("result") or {}
+    reason = result.get("reason")
+    if reason:
+        return f"Последний анализ доставлен, предложений в нём нет. Причина в отчёте — {reason}."
+    return "Последний анализ доставлен без предложений. Дополнительная причина в отчёте не сохранена."
+
+
+async def _show_empty_history(message: Message, state: FSMContext, connections, user_id: int, account: str):
+    profile_step = await state.get_state()
+    if profile_step == ProfileForm.confirm.state:
+        await message.answer("Поля профиля заполнены. Нажмите «Сохранить профиль», чтобы подтвердить параметры.",
+                             reply_markup=PROFILE_CONFIRM_KEYBOARD)
+        return
+    if profile_step == ProfileForm.value.state:
+        await message.answer("Заполнение профиля ещё идёт. Ответьте на текущий вопрос, затем нажмите «Сохранить профиль».")
+        return
+    profile = connections.repo.get_profile(user_id)
+    if profile is None:
+        await message.answer("Подтверждённый профиль отсутствует. Откройте /profile, заполните поля и нажмите «Сохранить профиль».")
+        return
+    run = connections.repo.last_analysis_run(user_id, account)
+    await message.answer(f"Профиль сохранён · версия {profile.revision}.\n{_analysis_status(run, profile.revision)}")
+
+
+async def cmd_advice(message: Message, command: CommandObject, connections, state: FSMContext):
     user = connections.user(message.chat.id)
     account = connections.selected_account(message.chat.id)
     identity = (command.args or "").strip()
@@ -64,7 +101,7 @@ async def cmd_advice(message: Message, command: CommandObject, connections):
         return
     proposals = connections.repo.list_advice(user.id, account)
     if not proposals:
-        await message.answer("Для выбранного счёта сохранённых предложений пока нет. Запросите /analysis после заполнения /profile.")
+        await _show_empty_history(message, state, connections, user.id, account)
         return
     for proposal in proposals:
         markup = advice_links(message.chat.id, [("Основания и риски", proposal.id)])

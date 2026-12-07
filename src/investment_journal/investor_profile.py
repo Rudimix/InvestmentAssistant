@@ -23,6 +23,9 @@ QUESTIONS = (
     ("max_sector_pct", "Укажите максимальную долю одного сектора в процентах, например 40%."),
 )
 RISK_LABELS = {"low": "низкий", "medium": "средний", "high": "высокий"}
+PROFILE_CONFIRM_KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="Сохранить профиль")]], resize_keyboard=True,
+)
 
 
 class ProfileForm(StatesGroup):
@@ -102,7 +105,7 @@ async def profile_value(message: Message, state: FSMContext, connections, report
                                         "confirmed_at": reports.clock(), **values})
     await state.set_state(ProfileForm.confirm)
     await send_profile_text(message, profile_description(profile)+"\nПодтвердите сохранение или отправьте /cancel.",
-                            ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="Сохранить профиль")]], resize_keyboard=True))
+                            PROFILE_CONFIRM_KEYBOARD)
 
 
 async def profile_confirm(message: Message, state: FSMContext, connections, reports):

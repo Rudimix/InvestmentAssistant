@@ -316,6 +316,10 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Минимум денег — 10000 RUB", visible.text)
         self.assertEqual(self.sent[-1].parse_mode, "HTML")
         self.assertIsNone(self.connections.repo.get_profile(user.id))
+        await self.send("/advice")
+        self.assertIn("Поля профиля заполнены", self.sent[-1].text)
+        self.assertEqual(self.sent[-1].reply_markup.keyboard[0][0].text, "Сохранить профиль")
+        self.assertNotIn("/analysis", self.sent[-1].text)
         await self.send("Сохранить профиль")
         self.assertEqual(self.connections.repo.get_profile(user.id).revision, 1)
         self.assertIsNone(self.connections.repo.get_profile(self.connections.user(8).id))
@@ -325,6 +329,46 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Значение не подходит", self.sent[-1].text)
         await self.send("/cancel")
         self.assertEqual(self.connections.repo.get_profile(user.id).goal, "Доход к пенсии")
+
+    async def test_advice_explains_analysis_made_before_profile_and_empty_delivered_report(self):
+        user = self.connections.user(7)
+        repo = self.connections.repo
+        await self.send("/analysis")
+        await self.send("/advice")
+        self.assertIn("Подтверждённый профиль отсутствует", self.sent[-1].text)
+        self.assertNotIn("/analysis", self.sent[-1].text)
+
+        repo.save_profile(user.id, replace(profile(), user_id=user.id))
+        await self.send("/advice")
+        self.assertIn("Профиль сохранён · версия 1", self.sent[-1].text)
+        self.assertIn("Запустите /analysis", self.sent[-1].text)
+        self.assertNotIn("/profile", self.sent[-1].text)
+
+        await self.send("/analysis")
+        account = self.connections.selected_account(7)
+        repo.create_run(user.id, "another-account", "manual", "remote-analysis", NOW + timedelta(seconds=1))
+        repo.create_run(user.id, account, "manual", "screening", NOW + timedelta(seconds=2), report_kind="screening")
+        await self.send("/advice")
+        self.assertIn("Последний анализ доставлен", self.sent[-1].text)
+        self.assertIn("AI-предложения не настроены", self.sent[-1].text)
+        self.assertNotIn("/profile", self.sent[-1].text)
+        self.assertNotIn("/analysis", self.sent[-1].text)
+
+    async def test_advice_waits_for_current_report_and_explains_disabled_section(self):
+        user = self.connections.user(7)
+        repo = self.connections.repo
+        account = self.connections.selected_account(7)
+        repo.save_profile(user.id, replace(profile(), user_id=user.id))
+        repo.create_run(user.id, account, "manual", "current-analysis", NOW)
+        await self.send("/advice")
+        self.assertIn("Анализ уже запрошен", self.sent[-1].text)
+        self.assertNotIn("/profile", self.sent[-1].text)
+        self.assertNotIn("/analysis", self.sent[-1].text)
+        repo.create_run(user.id, account, "scheduled", "without-advice", NOW + timedelta(seconds=1),
+                        manifest={"sections": ["analysis"]})
+        await self.send("/advice")
+        self.assertIn("без раздела предложений", self.sent[-1].text)
+        self.assertIn("/analysis", self.sent[-1].text)
 
     async def test_profile_invalid_percent_and_cash_units(self):
         await self.send("/profile")
