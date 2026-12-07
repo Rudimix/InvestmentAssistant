@@ -1,7 +1,9 @@
 """Отклонения от подтверждённых ограничений и доступные экспозиции портфеля."""
 
 from decimal import Decimal
+from uuid import UUID
 
+from .formatting import money
 from .models import PROFILE_FIELDS, HistoricalAnalysis, InvestorProfile, decimal_value
 
 
@@ -108,17 +110,42 @@ def analysis_profile_assessment(analysis, profile: InvestorProfile | None, histo
                           {p.key: p.sector for p in positions if p.sector})
 
 
-def profile_assessment_lines(assessment: dict) -> list[str]:
+def _ticker_label(ticker: str) -> str:
+    if ticker and ticker != "?":
+        try:
+            UUID(ticker)
+        except ValueError:
+            return ticker
+    return "тикер недоступен"
+
+
+def _percentage(value: Decimal) -> str:
+    number = f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+    return f"{number} %"
+
+
+def profile_assessment_lines(assessment: dict, position_tickers: dict[str, str]) -> list[str]:
     """Подтверждённые отклонения с единицами и ограничениями покрытия."""
     labels = {"minimum_cash": "Минимальный денежный остаток", "max_position_pct": "Доля позиции",
               "max_sector_pct": "Доля сектора"}
     lines = ["Ограничения профиля"]
     for violation in assessment.get("violations", []):
         key = violation["metric_id"]
-        unit = assessment["units"][key]
-        label = labels[violation["profile_ref"]]
-        actual, limit = violation["actual"], violation["limit"]
-        lines.append(f"{label} · {key} · фактически {actual} {unit} · ограничение {limit} {unit}")
+        field = violation["profile_ref"]
+        label = labels[field]
+        actual, limit = (decimal_value(violation[name]) for name in ("actual", "limit"))
+        if field == "max_position_pct":
+            position = key.removeprefix("position:").removesuffix(":weight")
+            label = f"{label} · {_ticker_label(position_tickers.get(position, ''))}"
+        elif field == "max_sector_pct":
+            sector = key.removeprefix("sector:").removesuffix(":weight")
+            label = f"{label} · {sector}"
+        if field == "minimum_cash":
+            currency = assessment["units"][key]
+            values = f"фактически {money(actual, currency)} · минимум {money(limit, currency)}"
+        else:
+            values = f"фактически {_percentage(actual)} · ограничение {_percentage(limit)}"
+        lines.append(f"{label} · {values}")
     lines.extend(assessment.get("limitations", []))
     if len(lines) == 1:
         lines.append("По доступным проверенным показателям отклонений не выявлено")

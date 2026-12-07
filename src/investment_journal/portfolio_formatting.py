@@ -85,8 +85,10 @@ def portfolio_report_parts(analysis: PortfolioAnalysis, events: EventBatch, expl
     if context.get("profile_revision") is not None:
         revision = context["profile_revision"]
         add(f"Профиль · версия {revision}" if revision else "Профиль потребностей доступен через /profile")
+    positions = {item.key: item for item in analysis.snapshot.positions}
     if context.get("profile_assessment"):
-        add("\n".join(profile_assessment_lines(context["profile_assessment"])))
+        tickers = {key: item.ticker for key, item in positions.items()}
+        add("\n".join(profile_assessment_lines(context["profile_assessment"], tickers)))
     if context.get("advice"):
         add("\n".join(advice_lines(context["advice"])))
     if analysis.snapshot.source_time:
@@ -97,7 +99,6 @@ def portfolio_report_parts(analysis: PortfolioAnalysis, events: EventBatch, expl
         f"{TYPE_LABELS.get(kind, kind)} — {money(value, analysis.snapshot.currency)}" for kind, value in analysis.by_type.items()))
     add("Валюты инструментов, стоимость в валюте портфеля\n" + "\n".join(
         f"{currency.upper()} — {money(value, analysis.snapshot.currency)}" for currency, value in analysis.by_currency.items()))
-    positions = {item.key: item for item in analysis.snapshot.positions}
     add("Позиции и доли\n" + "\n".join(
         f"{positions[key].ticker if key in positions else 'Денежный остаток'} — {weight:.2f}%"
         for key, weight in sorted(analysis.allocation.items(), key=lambda item: abs(item[1]), reverse=True)))

@@ -18,6 +18,7 @@ from investment_journal.portfolio_events import report_context
 from investment_journal.portfolio_formatting import portfolio_report_parts, text_units
 from investment_journal.portfolio_reports import PortfolioReportService, failure_details
 from investment_journal.market import snapshot_from
+from investment_journal.profile_metrics import analysis_profile_assessment
 from test_portfolio_market import NOW, portfolio_response
 from test_portfolio_sources import SourceTools
 from test_analysis_models import profile
@@ -52,6 +53,16 @@ class VisibleHtml(HTMLParser):
 
 
 class ReportFormattingTests(unittest.TestCase):
+    def test_limit_uses_snapshot_ticker_for_position_uuid(self):
+        uid = "894f331a-910b-4c80-9abf-7c3288587d07"
+        raw = portfolio_response()
+        raw["positions"][0]["positionUid"] = uid
+        analysis = portfolio_structure(snapshot_from(raw, 1, "account", NOW))
+        context = {"profile_assessment": analysis_profile_assessment(analysis, profile())}
+        report = "\n".join(portfolio_report_parts(analysis, EventBatch(), {"available": False}, context, "report-id"))
+        self.assertIn("Доля позиции · SHARE · фактически 83,33 % · ограничение 25 %", report)
+        self.assertNotIn(uid, report)
+
     def test_failure_diagnostics_stop_at_cyclic_causes(self):
         error = ValueError("private")
         error.__cause__ = error

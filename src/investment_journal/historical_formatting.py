@@ -41,7 +41,8 @@ def historical_report_parts(analysis, report_id: str, limit: int = 3500, profile
     if analysis.quality:
         lines.extend(["Ограничения данных", *analysis.quality])
     if assessment:
-        lines.extend(profile_assessment_lines(assessment))
+        tickers = {p.key: p.ticker for p in analysis.end_state.positions}
+        lines.extend(profile_assessment_lines(assessment, tickers))
     if advice:
         lines.extend(advice_lines(advice))
     if events:

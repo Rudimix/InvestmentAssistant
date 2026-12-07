@@ -10,11 +10,13 @@ from unittest.mock import AsyncMock, patch
 import _support  # noqa: F401
 from investment_journal.analysis_periods import explicit_period
 from investment_journal.historical_analysis import compare_history
+from investment_journal.historical_formatting import historical_report_parts
 from investment_journal.historical_service import historical_analysis, replay_history
 from investment_journal.models import HistoricalPosition, HistoricalState, OperationBatch, data_json
 from investment_journal.portfolio_analysis import PortfolioAnalysisService
+from investment_journal.profile_metrics import analysis_profile_assessment
 from investment_journal.storage import JournalRepository
-from test_analysis_models import NOW
+from test_analysis_models import NOW, profile
 from test_portfolio_history import anchor, movement
 
 
@@ -56,6 +58,17 @@ class HistoricalAnalysisTests(unittest.TestCase):
         result = compare_history(self.period, first, last, OperationBatch([sale], True))
         self.assertEqual(result.contributions[p.key], D(100))
         self.assertEqual(result.metrics["unallocated_change"], D(0))
+
+    def test_limit_uses_ticker_at_end_of_period(self):
+        uid = "894f331a-910b-4c80-9abf-7c3288587d07"
+        position = HistoricalPosition(uid, "NEW", "share", "rub", D(10), value=D("42189.837"))
+        first = replace(self.first, positions=[replace(position, ticker="OLD")])
+        last = replace(self.last, positions=[position], total=D(100000))
+        analysis = compare_history(self.period, first, last, OperationBatch([], True))
+        assessment = analysis_profile_assessment(analysis, profile())
+        report = "\n".join(historical_report_parts(analysis, "report-id", assessment=assessment))
+        self.assertIn("Доля позиции · NEW · фактически 42,19 % · ограничение 25 %", report)
+        self.assertNotIn(uid, report)
 
 
 class HistoricalServiceTests(unittest.IsolatedAsyncioTestCase):
