@@ -2,7 +2,7 @@
 
 import itertools
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
@@ -13,7 +13,9 @@ from _support import TEST_TOKEN, FakeToolClient, future_expiration, make_connect
 from investment_journal.__main__ import build_dispatcher
 from investment_journal.bot import COMMANDS
 from investment_journal.config import load_settings
+from investment_journal.formatting import hypothesis_time
 from investment_journal.llm import ChatCompletionsClient, InvestmentAgent
+from investment_journal.models import DecisionDraft
 
 _ids = itertools.count(1)
 
@@ -36,7 +38,8 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tools = FakeToolClient()
         settings = load_settings({"TELEGRAM_BOT_TOKEN": "42:TEST"}, dotenv=None)
-        self.dp = build_dispatcher(settings, make_connections(self.tools, connected=()))
+        self.connections = make_connections(self.tools, connected=())
+        self.dp = build_dispatcher(settings, self.connections)
         self.bot = Bot("42:TEST")
         self.sent: list[str] = []
         self.deleted: list[int] = []
@@ -54,6 +57,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.patch.stop()
         await self.bot.session.close()
+        self.connections.repo.close()
 
     async def send(self, text: str) -> str:
         await self.dp.feed_update(self.bot, update(text))
@@ -80,6 +84,41 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("price", dict(COMMANDS))
         self.assertNotIn("/price", await self.send("/help"))
         self.assertIn("Неизвестная команда", await self.send("/price SBER"))
+
+    async def test_open_hypotheses_summary_without_broker_connection(self):
+        repo = self.connections.repo
+        owner = self.connections.user(7)
+        other = self.connections.user(8)
+        now = datetime.now(timezone.utc)
+        created = now - timedelta(days=3)
+        next_deadline = now + timedelta(days=1)
+        overdue = now - timedelta(days=1)
+        repo.add_decision(DecisionDraft(owner.id, "hold", "LEGACY", "Гипотеза без срока"), 100, created)
+        repo.add_decision(DecisionDraft(owner.id, "buy", "NEXT", "Проверяем <событие>", next_deadline), 120, created)
+        repo.add_decision(DecisionDraft(owner.id, "sell", "WAIT", "Ожидаем итог", overdue), 90, created)
+        closed = repo.add_decision(DecisionDraft(owner.id, "buy", "CLOSED", "Запись уже закрыта"), 100, created)
+        repo.close_decision(closed, 110, now)
+        repo.add_decision(DecisionDraft(other.id, "hold", "OTHER", "Гипотеза другого владельца"), 100, created)
+
+        self.assertIn("ideas", dict(COMMANDS))
+        self.assertIn("/ideas", await self.send("/help"))
+        summary = await self.send("/ideas")
+        self.assertIn("Всего 3 · Ожидают итоговую цену 1", summary)
+        self.assertIn("Продажа WAIT по 90", summary)
+        self.assertIn("срок истёк, ожидаем итоговую цену", summary)
+        self.assertIn(hypothesis_time(next_deadline), summary)
+        self.assertIn("Срок не задан", summary)
+        self.assertIn("&lt;событие&gt;", summary)
+        self.assertLess(summary.index("WAIT"), summary.index("NEXT"))
+        self.assertLess(summary.index("NEXT"), summary.index("LEGACY"))
+        self.assertNotIn("CLOSED", summary)
+        self.assertNotIn("OTHER", summary)
+        self.assertEqual(self.tools.calls, [])
+
+    async def test_empty_open_hypotheses_summary(self):
+        summary = await self.send("/ideas")
+        self.assertIn("Открытых гипотез нет", summary)
+        self.assertIn("/idea.", summary)
 
     async def test_group_chats_are_ignored(self):
         await self.dp.feed_update(self.bot, update("/start", Chat(id=-100, type="group")))

@@ -26,8 +26,8 @@ from .stock_ui import register_stock_handlers
 from .forecast_observation import refresh_forecast, observation_lines
 from .forecast_ui import register_forecast_handlers
 from .connections import Connections, NotConnected, looks_like_token
-from .formatting import (MOSCOW, format_accounts, format_journal, format_portfolio, format_review, format_reviews,
-                         format_stats, hypothesis_time)
+from .formatting import (MOSCOW, format_accounts, format_journal, format_open_hypotheses, format_portfolio,
+                         format_review, format_reviews, format_stats, hypothesis_time)
 from .message_formatting import answer_formatted, message_parts
 from .journal import JournalError, JournalService
 from .llm import InvestmentAgent, LlmError
@@ -52,6 +52,7 @@ HELP = (
     "/advice — история предложений и их основания\n"
     "/stocks — подбор акций российского бизнеса\n"
     "/idea — записать гипотезу (buy/sell/hold) с ценой и сроком окончания\n"
+    "/ideas — сводка открытых гипотез со сроками\n"
     "/journal — все записи журнала\n"
     "/review — проверить открытые гипотезы по текущим ценам\n"
     "/close НОМЕР — досрочно закрыть гипотезу по текущей цене\n"
@@ -84,6 +85,7 @@ COMMANDS = (
     ("stocks", "Подбор акций российского бизнеса"),
     ("stats", "Статистика и график свечей: /stats SBER 1d 30"),
     ("idea", "Записать гипотезу"),
+    ("ideas", "Открытые гипотезы и сроки"),
     ("review", "Проверить открытые гипотезы"),
     ("journal", "Журнал гипотез"),
     ("close", "Закрыть гипотезу: /close 3"),
@@ -371,6 +373,12 @@ async def idea_expiration(message: Message, state: FSMContext, connections: Conn
     await message.answer(caption)
 
 
+async def cmd_ideas(message: Message, connections: Connections) -> None:
+    user = connections.user(message.chat.id)
+    decisions = connections.repo.list_decisions(user.id, open_only=True)
+    await answer_formatted(message, format_open_hypotheses(decisions))
+
+
 async def cmd_journal(message: Message, connections: Connections) -> None:
     user = connections.user(message.chat.id)
     decisions = connections.repo.list_decisions(user.id)
@@ -498,6 +506,7 @@ HANDLERS = (
     (cmd_analysis, (Command("analysis"),)),
     (cmd_schedule, (Command("schedule"),)),
     (cmd_idea, (Command("idea"),)),
+    (cmd_ideas, (Command("ideas"),)),
     (cmd_cancel, (Command("cancel"),)),
     (cmd_journal, (Command("journal"),)),
     (cmd_review, (Command("review"),)),

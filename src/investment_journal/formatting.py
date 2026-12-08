@@ -36,11 +36,11 @@ def hypothesis_time(value: datetime) -> str:
     return f"{value.astimezone(MOSCOW):%d.%m.%Y %H:%M} МСК"
 
 
-def format_decision(d: Decision) -> str:
+def format_decision(d: Decision, *, now: datetime | None = None) -> str:
     status = "открыто"
     if not d.is_open:
         status = f"закрыто по {d.exit_price:g}"
-    elif d.is_overdue(datetime.now(timezone.utc)):
+    elif d.is_overdue(now or datetime.now(timezone.utc)):
         status = "срок истёк, ожидаем итоговую цену"
     text = (
         f"#{d.id} {KIND_LABELS.get(d.kind, d.kind)} {d.ticker} по {d.entry_price:g} "
@@ -59,6 +59,21 @@ def format_journal(decisions: list[Decision]) -> str:
     if not decisions:
         return "Журнал пуст. Добавьте гипотезу командой /idea."
     return "\n\n".join(format_decision(d) for d in decisions)
+
+
+def format_open_hypotheses(decisions: list[Decision]) -> str:
+    if not decisions:
+        return "Открытых гипотез нет\n\nДобавьте гипотезу через /idea."
+
+    now = datetime.now(timezone.utc)
+    waiting = sum(decision.is_overdue(now) for decision in decisions)
+    entries = ["Открытые гипотезы", f"Всего {len(decisions)} · Ожидают итоговую цену {waiting}"]
+    for decision in sorted(decisions, key=lambda d: (d.expires_at is None, d.expires_at, d.id)):
+        entry = format_decision(decision, now=now)
+        if decision.expires_at is None:
+            entry += "\nСрок не задан"
+        entries.append(entry)
+    return "\n\n".join(entries)
 
 
 def format_review(r: DecisionReview) -> str:
