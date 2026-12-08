@@ -1,8 +1,9 @@
 """Рыночные данные через инструменты официального T-Invest MCP."""
 
 import unittest
+from unittest.mock import patch
 
-from _support import FakeToolClient
+from _support import FakeToolClient, value
 from investment_journal.market import MarketDataService, parse_portfolio, pick_instrument, quotation
 from investment_journal.mcp_client import ToolError
 
@@ -44,6 +45,25 @@ class MarketDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names.count("invest_find_instrument"), 1)
         self.assertEqual(self.tools.calls[-1], ("invest_get_market_values", {
             "instrumentId": ["SiZ6_SPBFUT"], "values": ["INSTRUMENT_VALUE_LAST_PRICE"]}))
+
+    async def test_last_prices_match_batch_by_identifier_and_skip_missing_quotes(self):
+        uid = "e6123145-9665-43e0-8413-cd61b8aa9b13"
+
+        def quote(price, **identity):
+            return {**identity, "values": [{"type": "INSTRUMENT_VALUE_LAST_PRICE", "value": value(price)}]}
+
+        response = {"instruments": [quote(80, instrumentUid=uid), quote("bad", ticker="BRZ6", classCode="SPBFUT"),
+                                    quote(999, ticker="SBER", classCode="SPEQ"), quote(250, ticker="SBER", classCode="TQBR"),
+                                    quote(90000, ticker="SIZ6", classCode="SPBFUT")]}
+        with patch.object(self.tools, "_invest_get_market_values", return_value=response):
+            prices = await self.market.last_prices(["SIZ6", "NOPE", "SBER", "SBER", "BRZ6", uid])
+        self.assertEqual(prices, {"SIZ6": 90000, "SBER": 250, uid: 80})
+        quotes = [args["instrumentId"] for name, args in self.tools.calls if name == "invest_get_market_values"]
+        self.assertEqual(quotes, [["SiZ6_SPBFUT", "SBER_TQBR", "BRZ6_SPBFUT", uid]])
+
+    async def test_last_prices_skip_batch_if_no_ticker_resolves(self):
+        self.assertEqual(await self.market.last_prices(["NOPE", "NOPE"]), {})
+        self.assertEqual([name for name, _ in self.tools.calls], ["invest_find_instrument"])
 
     async def test_instrument_id_passthrough(self):
         self.assertEqual(await self.market.instrument_id("sber_tqbr"), "SBER_TQBR")

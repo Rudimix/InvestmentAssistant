@@ -77,13 +77,15 @@ class FakeToolClient:
         return {"instruments": found}
 
     def _invest_get_market_values(self, args):
-        try:
-            ticker = self._ticker(args["instrumentId"][0])
-        except ToolError:
-            return {"instruments": []}
-        return {"instruments": [{"values": [{"type": "INSTRUMENT_VALUE_LAST_PRICE",
-                                             "value": value(self.prices[ticker])}],
-                                 "ticker": ticker, "priceCurrency": "rub"}]}
+        instruments = []
+        for identifier in args["instrumentId"]:
+            try:
+                ticker = self._ticker(identifier)
+            except ToolError:
+                continue
+            instruments.append({"ticker": ticker, "classCode": identifier.partition("_")[2], "priceCurrency": "rub",
+                                "values": [{"type": "INSTRUMENT_VALUE_LAST_PRICE", "value": value(self.prices[ticker])}]})
+        return {"instruments": instruments}
 
     def _invest_get_candles(self, args):
         self._ticker(args["instrumentId"])

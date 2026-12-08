@@ -1,5 +1,6 @@
 """Рыночные данные через официальный MCP-сервер Т-Инвестиций (инструменты ``invest_*``)."""
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from math import isfinite
@@ -58,6 +59,41 @@ class MarketDataService:
         if price <= 0:
             raise ToolError(f"Нет цены для {ticker.upper()}")
         return price
+
+    async def last_prices(self, tickers: Iterable[str]) -> dict[str, float]:
+        """Получить доступные цены одним запросом для распознанных инструментов."""
+        resolved = {}
+        for ticker in dict.fromkeys(tickers):
+            try:
+                resolved[ticker] = await self.instrument_id(ticker)
+            except ToolError as error:
+                if error.authorization:
+                    raise
+        if not resolved:
+            return {}
+
+        data = await self._tools.call("invest_get_market_values", {
+            "instrumentId": list(dict.fromkeys(resolved.values())), "values": ["INSTRUMENT_VALUE_LAST_PRICE"],
+        })
+        prices = {}
+        for quote in data.get("instruments") or ():
+            if not isinstance(quote, dict):
+                continue
+            try:
+                price = instrument_last_price(quote)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if price is None or not isfinite(price) or price <= 0:
+                continue
+            ticker, board = quote.get("ticker"), quote.get("classCode")
+            identifiers = (f"{ticker}_{board}" if ticker and board else None,
+                           quote.get("instrumentId"), quote.get("instrumentUid"), quote.get("uid"))
+            for identifier in identifiers:
+                if isinstance(identifier, str) and identifier:
+                    prices.setdefault(identifier.upper(), price)
+
+        return {ticker: prices[identifier.upper()] for ticker, identifier in resolved.items()
+                if identifier.upper() in prices}
 
     async def candles(self, ticker: str, interval: str = "1d", bars: int = 30) -> list[Candle]:
         if interval not in INTERVALS:
@@ -257,11 +293,18 @@ def pick_instrument(ticker: str, instruments: list[dict[str, Any]]) -> str:
     return f"{best['ticker']}_{best['classCode']}"
 
 
+def instrument_last_price(instrument: dict[str, Any]) -> float | None:
+    for item in instrument.get("values", []):
+        if item.get("type") == "INSTRUMENT_VALUE_LAST_PRICE":
+            return quotation(item.get("value"))
+    return None
+
+
 def last_price_from(data: dict[str, Any]) -> float:
     for instrument in data.get("instruments", []):
-        for item in instrument.get("values", []):
-            if item.get("type") == "INSTRUMENT_VALUE_LAST_PRICE":
-                return quotation(item.get("value"))
+        price = instrument_last_price(instrument)
+        if price is not None:
+            return price
     return 0.0
 
 

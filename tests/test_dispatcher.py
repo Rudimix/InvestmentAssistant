@@ -146,7 +146,7 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("⏳ ждёт итоговую цену", rows[f"#{expired.id}"])
         self.assertIn("Текущая цена · 100 (+1.01%)", summary)
         quoted = [args["instrumentId"] for name, args in self.tools.calls if name == "invest_get_market_values"]
-        self.assertEqual(quoted, [["SiZ6_SPBFUT"], ["SBER_TQBR"]])
+        self.assertEqual(quoted, [["SiZ6_SPBFUT", "SBER_TQBR"]])
 
     async def test_empty_open_hypotheses_summary(self):
         summary = await self.send("/ideas")
