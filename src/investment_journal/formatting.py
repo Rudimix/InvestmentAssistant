@@ -36,12 +36,14 @@ def hypothesis_time(value: datetime) -> str:
     return f"{value.astimezone(MOSCOW):%d.%m.%Y %H:%M} МСК"
 
 
-def format_decision(d: Decision, *, now: datetime | None = None) -> str:
-    status = "открыто"
-    if not d.is_open:
-        status = f"закрыто по {d.exit_price:g}"
-    elif d.is_overdue(now or datetime.now(timezone.utc)):
-        status = "срок истёк, ожидаем итоговую цену"
+def format_decision(d: Decision, *, status: str | None = None) -> str:
+    if status is None:
+        if not d.is_open:
+            status = f"закрыто по {d.exit_price:g}"
+        elif d.is_overdue(datetime.now(timezone.utc)):
+            status = "срок истёк, ожидаем итоговую цену"
+        else:
+            status = "открыто"
     text = (
         f"#{d.id} {KIND_LABELS.get(d.kind, d.kind)} {d.ticker} по {d.entry_price:g} "
         f"({d.created_at:%d.%m.%Y}, {status})\n«{d.hypothesis}»"
@@ -66,14 +68,19 @@ def format_open_hypotheses(decisions: list[Decision]) -> str:
         return "Открытых гипотез нет\n\nДобавьте гипотезу через /idea."
 
     now = datetime.now(timezone.utc)
-    waiting = sum(decision.is_overdue(now) for decision in decisions)
-    entries = ["Открытые гипотезы", f"Всего {len(decisions)} · Ожидают итоговую цену {waiting}"]
+    waiting = 0
+    entries = []
     for decision in sorted(decisions, key=lambda d: (d.expires_at is None, d.expires_at, d.id)):
-        entry = format_decision(decision, now=now)
-        if decision.expires_at is None:
-            entry += "\nСрок не задан"
-        entries.append(entry)
-    return "\n\n".join(entries)
+        if decision.is_overdue(now):
+            status = "⏳ ждёт итоговую цену"
+            waiting += 1
+        elif decision.expires_at is None:
+            status = "⚪ открыта без срока"
+        else:
+            status = "🟢 открыта"
+        entries.append(format_decision(decision, status=status))
+    totals = f"Всего {len(decisions)} · Ожидают итоговую цену {waiting}"
+    return "\n\n".join(("Открытые гипотезы", totals, *entries))
 
 
 def format_review(r: DecisionReview) -> str:
