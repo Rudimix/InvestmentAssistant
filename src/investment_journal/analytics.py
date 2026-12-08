@@ -243,17 +243,19 @@ def pct_change(old: float, new: float) -> float:
     return (new - old) / old * 100
 
 
-def review_decision(decision: Decision, price: float, threshold: float = HOLD_THRESHOLD_PCT) -> DecisionReview:
+def review_decision(decision: Decision, price: float, threshold: float = HOLD_THRESHOLD_PCT, *,
+                    provisional: bool = False) -> DecisionReview:
     """Сравнить гипотезу с фактом.
 
     * buy подтверждается ростом, sell — падением цены больше порога;
     * hold подтверждается, если цена осталась в коридоре ±порог;
-    * для открытых решений внутри коридора вердикт — pending.
+    * для открытых решений внутри коридора вердикт — pending,
+      если не запрошена предварительная оценка по правилам закрытия.
     """
     if decision.kind not in _JUDGES:
         raise ValueError(f"Неизвестный тип решения: {decision.kind}")
     change = pct_change(decision.entry_price, price)
-    result, verdict = _JUDGES[decision.kind](change, threshold, decision.is_open)
+    result, verdict = _JUDGES[decision.kind](change, threshold, decision.is_open and not provisional)
     return DecisionReview(decision, price, change, result, verdict)
 
 

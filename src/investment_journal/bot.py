@@ -376,7 +376,17 @@ async def idea_expiration(message: Message, state: FSMContext, connections: Conn
 async def cmd_ideas(message: Message, connections: Connections) -> None:
     user = connections.user(message.chat.id)
     decisions = connections.repo.list_decisions(user.id, open_only=True)
-    await answer_formatted(message, format_open_hypotheses(decisions))
+    now = datetime.now(timezone.utc)
+    active = [decision for decision in decisions if not decision.is_overdue(now)]
+    reviews = {}
+    if active and connections.is_connected(message.chat.id):
+        try:
+            async with connections.journal(message.chat.id) as journal:
+                reviews = await journal.provisional_reviews(active)
+        except (NotConnected, ToolError):
+            pass
+        decisions = connections.repo.list_decisions(user.id, open_only=True)
+    await answer_formatted(message, format_open_hypotheses(decisions, reviews))
 
 
 async def cmd_journal(message: Message, connections: Connections) -> None:

@@ -12,6 +12,7 @@ VERDICT_LABELS = {
     "refuted": "❌ не подтверждается",
     "pending": "⏳ пока рано судить",
 }
+PROVISIONAL_VERDICT_LABELS = {"confirmed": "🟢 пока оправдывается", "refuted": "🟡 пока не оправдывается"}
 FINAL_VERDICT_LABELS = {"confirmed": "✅ Гипотеза подтвердилась", "refuted": "❌ Гипотеза не подтвердилась"}
 MOSCOW = ZoneInfo("Europe/Moscow")
 TREND_LABELS = {"up": "восходящий", "down": "нисходящий", "flat": "боковой"}
@@ -63,7 +64,7 @@ def format_journal(decisions: list[Decision]) -> str:
     return "\n\n".join(format_decision(d) for d in decisions)
 
 
-def format_open_hypotheses(decisions: list[Decision]) -> str:
+def format_open_hypotheses(decisions: list[Decision], reviews: dict[int, DecisionReview]) -> str:
     if not decisions:
         return "Открытых гипотез нет\n\nДобавьте гипотезу через /idea."
 
@@ -71,14 +72,21 @@ def format_open_hypotheses(decisions: list[Decision]) -> str:
     waiting = 0
     entries = []
     for decision in sorted(decisions, key=lambda d: (d.expires_at is None, d.expires_at, d.id)):
+        review = reviews.get(decision.id)
         if decision.is_overdue(now):
             status = "⏳ ждёт итоговую цену"
             waiting += 1
-        elif decision.expires_at is None:
-            status = "⚪ открыта без срока"
+            review = None
+        elif review is None:
+            status = "⚪ текущая цена недоступна"
         else:
-            status = "🟢 открыта"
-        entries.append(format_decision(decision, status=status))
+            status = PROVISIONAL_VERDICT_LABELS[review.verdict]
+        entry = format_decision(decision, status=status)
+        if review is not None:
+            entry += f"\nТекущая цена · {review.price:g} ({signed_pct(review.change_pct)})"
+        if decision.expires_at is None:
+            entry += "\nСрок не задан"
+        entries.append(entry)
     totals = f"Всего {len(decisions)} · Ожидают итоговую цену {waiting}"
     return "\n\n".join(("Открытые гипотезы", totals, *entries))
 

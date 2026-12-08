@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from .analytics import DecisionReview, review_decision
 from .market import MarketDataService
+from .mcp_client import ToolError
 from .models import DECISION_KINDS, Decision, DecisionDraft, User
 from .storage import JournalRepository
 
@@ -70,6 +71,22 @@ class JournalService:
             if d.ticker not in cache:
                 cache[d.ticker] = await self.market.last_price(d.ticker)
             reviews.append(review_decision(d, cache[d.ticker]))
+        return reviews
+
+    async def provisional_reviews(self, decisions: list[Decision]) -> dict[int, DecisionReview]:
+        """Оценить выбранные гипотезы, запрашивая цену один раз для каждого тикера."""
+        prices: dict[str, float | None] = {}
+        reviews = {}
+        for decision in decisions:
+            ticker = decision.ticker
+            if ticker not in prices:
+                try:
+                    prices[ticker] = await self.market.last_price(ticker)
+                except ToolError:
+                    prices[ticker] = None
+            price = prices[ticker]
+            if price is not None:
+                reviews[decision.id] = review_decision(decision, price, provisional=True)
         return reviews
 
     async def close(self, user: User, decision_id: int) -> DecisionReview:

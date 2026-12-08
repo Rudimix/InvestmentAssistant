@@ -107,14 +107,46 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Продажа WAIT по 90", summary)
         self.assertIn("⏳ ждёт итоговую цену", summary)
         self.assertIn(hypothesis_time(next_deadline), summary)
-        self.assertIn("🟢 открыта", summary)
-        self.assertIn("⚪ открыта без срока", summary)
+        self.assertIn("⚪ текущая цена недоступна", summary)
+        self.assertIn("Срок не задан", summary)
         self.assertIn("&lt;событие&gt;", summary)
         self.assertLess(summary.index("WAIT"), summary.index("NEXT"))
         self.assertLess(summary.index("NEXT"), summary.index("LEGACY"))
         self.assertNotIn("CLOSED", summary)
         self.assertNotIn("OTHER", summary)
         self.assertEqual(self.tools.calls, [])
+
+    async def test_open_hypotheses_colors_follow_current_price(self):
+        await self.connections.connect(7, TEST_TOKEN)
+        self.tools.prices = {"SIZ6": 100}
+        owner = self.connections.user(7)
+        repo = self.connections.repo
+        now = datetime.now(timezone.utc)
+        cases = (
+            ("buy", 99, "🟢 пока оправдывается"),
+            ("buy", 100, "🟡 пока не оправдывается"),
+            ("sell", 101, "🟢 пока оправдывается"),
+            ("sell", 99, "🟡 пока не оправдывается"),
+            ("hold", 102, "🟢 пока оправдывается"),
+            ("hold", 90, "🟡 пока не оправдывается"),
+        )
+        saved = [(repo.add_decision(DecisionDraft(owner.id, kind, "SIZ6", "Проверяем направление цены"), entry), verdict)
+                 for kind, entry, verdict in cases]
+        missing = repo.add_decision(DecisionDraft(owner.id, "buy", "SBER", "Временно нет котировки"), 100)
+        expired = repo.add_decision(DecisionDraft(owner.id, "sell", "BRZ6", "Ждём цену на срок", now-timedelta(days=1)),
+                                    90, now-timedelta(days=2))
+
+        summary = await self.send("/ideas")
+        rows = {line.split(maxsplit=1)[0]: line for line in summary.splitlines() if line.startswith("#")}
+        for decision, verdict in saved:
+            with self.subTest(decision=decision.id):
+                self.assertIn(verdict, rows[f"#{decision.id}"])
+                self.assertTrue(repo.get_decision(owner.id, decision.id).is_open)
+        self.assertIn("⚪ текущая цена недоступна", rows[f"#{missing.id}"])
+        self.assertIn("⏳ ждёт итоговую цену", rows[f"#{expired.id}"])
+        self.assertIn("Текущая цена · 100 (+1.01%)", summary)
+        quoted = [args["instrumentId"] for name, args in self.tools.calls if name == "invest_get_market_values"]
+        self.assertEqual(quoted, [["SiZ6_SPBFUT"], ["SBER_TQBR"]])
 
     async def test_empty_open_hypotheses_summary(self):
         summary = await self.send("/ideas")
