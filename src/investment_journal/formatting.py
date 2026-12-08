@@ -1,6 +1,9 @@
 """Тексты сообщений бота."""
 
-from .analytics import CandleStats, DecisionReview
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from .analytics import CandleStats, DecisionReview, review_decision
 from .models import Account, Decision, Portfolio, Position
 
 KIND_LABELS = {"buy": "Покупка", "sell": "Продажа", "hold": "Удержание"}
@@ -9,6 +12,8 @@ VERDICT_LABELS = {
     "refuted": "❌ не подтверждается",
     "pending": "⏳ пока рано судить",
 }
+FINAL_VERDICT_LABELS = {"confirmed": "✅ Гипотеза подтвердилась", "refuted": "❌ Гипотеза не подтвердилась"}
+MOSCOW = ZoneInfo("Europe/Moscow")
 TREND_LABELS = {"up": "восходящий", "down": "нисходящий", "flat": "боковой"}
 ACCOUNT_TYPES = {
     "ACCOUNT_TYPE_TINKOFF": "брокерский",
@@ -27,12 +32,27 @@ def signed_pct(value: float) -> str:
     return f"{value:+.2f}%"
 
 
+def hypothesis_time(value: datetime) -> str:
+    return f"{value.astimezone(MOSCOW):%d.%m.%Y %H:%M} МСК"
+
+
 def format_decision(d: Decision) -> str:
-    status = "открыто" if d.is_open else f"закрыто по {d.exit_price:g}"
-    return (
+    status = "открыто"
+    if not d.is_open:
+        status = f"закрыто по {d.exit_price:g}"
+    elif d.is_overdue(datetime.now(timezone.utc)):
+        status = "срок истёк, ожидаем итоговую цену"
+    text = (
         f"#{d.id} {KIND_LABELS.get(d.kind, d.kind)} {d.ticker} по {d.entry_price:g} "
         f"({d.created_at:%d.%m.%Y}, {status})\n«{d.hypothesis}»"
     )
+    if d.expires_at is not None:
+        text += f"\nСрок окончания · {hypothesis_time(d.expires_at)}"
+    if not d.is_open:
+        text += f"\n{FINAL_VERDICT_LABELS[review_decision(d, d.exit_price).verdict]}"
+    if d.exit_price_at is not None:
+        text += f"\nЦена по свече на {hypothesis_time(d.exit_price_at)}"
+    return text
 
 
 def format_journal(decisions: list[Decision]) -> str:
@@ -43,9 +63,10 @@ def format_journal(decisions: list[Decision]) -> str:
 
 def format_review(r: DecisionReview) -> str:
     d = r.decision
+    labels = VERDICT_LABELS if d.is_open else FINAL_VERDICT_LABELS
     return (
         f"#{d.id} {KIND_LABELS.get(d.kind, d.kind)} {d.ticker}: {d.entry_price:g} → {r.price:g} "
-        f"({signed_pct(r.change_pct)})\n{VERDICT_LABELS[r.verdict]}"
+        f"({signed_pct(r.change_pct)})\n{labels[r.verdict]}"
     )
 
 

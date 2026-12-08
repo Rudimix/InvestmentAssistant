@@ -1,7 +1,8 @@
 """Рыночные данные через официальный MCP-сервер Т-Инвестиций (инструменты ``invest_*``)."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from math import isfinite
 from typing import Any
 from uuid import uuid4
 
@@ -68,6 +69,34 @@ class MarketDataService:
             "limit": bars,
         })
         return [parse_candle(c) for c in data.get("candles", [])]
+
+    async def price_at_deadline(self, ticker: str, deadline: datetime) -> tuple[float, datetime]:
+        """Цена последней завершённой минутной свечи к моменту окончания гипотезы."""
+        instrument = await self.instrument_id(ticker)
+        end = timestamp(deadline)
+        minute = timedelta(minutes=1)
+        for _ in range(7):
+            start = end - timedelta(days=1)
+            data = await self._tools.call("invest_get_candles", {
+                "instrumentId": instrument, "interval": INTERVALS["1m"],
+                "from": start.isoformat(), "to": end.isoformat(), "limit": 5,
+            })
+            try:
+                latest_at = start
+                latest = None
+                for row in data["candles"]:
+                    close_at = timestamp(row["time"]) + minute
+                    if start < close_at <= end and close_at > latest_at:
+                        latest_at, latest = close_at, row
+                if latest is not None:
+                    price = float(decimal_value(latest["close"]))
+                    if latest.get("isComplete") is True and isfinite(price) and price > 0:
+                        return price, latest_at
+                    break
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise ToolError("Некорректные данные исторической цены") from exc
+            end = start
+        raise ToolError(f"Историческая цена для {ticker.upper()} пока недоступна")
 
     async def accounts(self) -> list[Account]:
         """Открытые брокерские счета пользователя (без банковских)."""

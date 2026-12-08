@@ -11,7 +11,7 @@ from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
 from PIL import Image
 
-from _support import TEST_TOKEN, FakeToolClient, make_connections
+from _support import TEST_TOKEN, FakeToolClient, future_expiration, make_connections
 from investment_journal import bot
 from investment_journal.candle_chart import candle_chart
 from investment_journal.connections import NotConnected
@@ -135,7 +135,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await bot.idea_ticker(message("siz6"), self.state)
         msg = message("Рубль ослабнет из-за снижения ставки")
         await bot.idea_hypothesis(msg, self.state, self.connections)
-        self.assertEqual(last_answer(msg), "Записано #1: buy SIZ6 по 90000")
+        self.assertIn("по Москве", last_answer(msg))
+        self.assertEqual(self.connections.repo.list_decisions(self.connections.user(7).id), [])
+        expires = future_expiration()
+        msg = message(expires)
+        await bot.idea_expiration(msg, self.state, self.connections)
+        self.assertEqual(last_answer(msg), f"Записано #1: buy SIZ6 по 90000\nСрок окончания · {expires} МСК")
         self.assertIsNone(await self.state.get_state())
 
     async def test_idea_dialog_validation(self):
@@ -158,6 +163,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.state.set_state(bot.IdeaForm.hypothesis)
         msg = message("Дивиденды будут выше ожиданий")
         await bot.idea_hypothesis(msg, self.state, self.connections)
+        msg = message(future_expiration())
+        await bot.idea_expiration(msg, self.state, self.connections)
         self.assertIn("не сохранена", last_answer(msg))
         self.assertIsNone(await self.state.get_state())
 
@@ -169,6 +176,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_journal_review_close(self):
         await self.state.update_data(kind="buy", ticker="SIZ6")
         await bot.idea_hypothesis(message("Рубль ослабнет к концу года"), self.state, self.connections)
+        await bot.idea_expiration(message(future_expiration()), self.state, self.connections)
 
         msg = message()
         await bot.cmd_journal(msg, self.connections)
@@ -188,6 +196,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_review_price_failure(self):
         await self.state.update_data(kind="buy", ticker="SIZ6")
         await bot.idea_hypothesis(message("Рубль ослабнет к концу года"), self.state, self.connections)
+        await bot.idea_expiration(message(future_expiration()), self.state, self.connections)
         del self.tools.prices["SIZ6"]
         msg = message()
         await bot.cmd_review(msg, self.connections)

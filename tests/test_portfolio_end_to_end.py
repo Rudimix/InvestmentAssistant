@@ -21,7 +21,7 @@ from investment_journal.connections import Connections, TokenCipher
 from investment_journal.llm import ChatCompletionsClient
 from investment_journal.mcp_client import ToolError
 from investment_journal.portfolio_reports import PortfolioReportService
-from investment_journal.report_scheduling import ReportScheduler
+from investment_journal.report_scheduling import IntervalRule, ReportScheduler
 from investment_journal.storage import JournalRepository
 from test_portfolio_market import NOW, portfolio_response
 from test_portfolio_sources import FIXTURE
@@ -183,7 +183,7 @@ class PortfolioEndToEndTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tasks)
         await asyncio.sleep(0)
 
-    async def test_connect_select_manual_interval_and_calendar_reports(self):
+    async def test_connect_select_manual_reports_and_ignore_a_legacy_schedule(self):
         await self.connect()
         await self.send("/account 2")
         await self.send("/analysis")
@@ -192,36 +192,30 @@ class PortfolioEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["state"], "delivered")
         self.assertEqual(first["account_id"], "owner-a-second")
         self.assertTrue(json.loads(first["payload"])["explanation"]["available"])
-        await self.send("/schedule")
-        await self.click("Интервал")
-        await self.click("UTC")
-        await self.send("6ч")
-        await self.click("Период анализа")
-        await self.send("сравнение")
-        await self.click("Сохранить")
+        rule = IntervalRule(6, "hours", NOW+timedelta(hours=6), "UTC")
+        self.repo.save_schedule(user.id, first["account_id"], rule.to_dict(), rule.first_at)
         self.now += timedelta(hours=6)
         await self.tick()
-        interval = self.repo.last_run(user.id)
-        result = json.loads(interval["payload"])
-        self.assertEqual(interval["origin"], "scheduled")
+        self.assertEqual(self.repo.last_run(user.id)["id"], first["id"])
+        await self.send("/analysis")
+        second = self.repo.last_run(user.id)
+        result = json.loads(second["payload"])
+        self.assertEqual(second["origin"], "manual")
         self.assertEqual(result["analysis"]["metrics"]["external_flow"], "100")
         self.assertEqual(Decimal(result["analysis"]["metrics"]["change_after_flows"]), Decimal(20))
-        self.assertEqual(interval["baseline_id"], first["snapshot_id"])
+        self.assertEqual(second["baseline_id"], first["snapshot_id"])
         self.assertTrue(any(event["url"] == "https://example.com/event" for event in result["events"]["items"]))
-        await self.send("/schedule")
-        await self.click("Календарь")
-        await self.click("UTC")
-        await self.send("ежедневно 19:00")
-        await self.click("Сохранить")
         self.now = NOW+timedelta(hours=19)
         await self.tick()
-        calendar = self.repo.last_run(user.id)
-        result = json.loads(calendar["payload"])
-        self.assertEqual(calendar["state"], "delivered")
-        self.assertEqual(calendar["baseline_id"], interval["snapshot_id"])
+        self.assertEqual(self.repo.last_run(user.id)["id"], second["id"])
+        await self.send("/analysis")
+        third = self.repo.last_run(user.id)
+        result = json.loads(third["payload"])
+        self.assertEqual(third["state"], "delivered")
+        self.assertEqual(third["baseline_id"], second["snapshot_id"])
         self.assertEqual(Decimal(result["analysis"]["metrics"]["change_after_flows"]), Decimal(24))
         self.assertEqual(Decimal(result["analysis"]["metrics"]["unallocated_change"]), Decimal(0))
-        self.assertTrue(all(part["state"] == "sent" for part in self.repo.get_parts(user.id, calendar["id"])))
+        self.assertTrue(all(part["state"] == "sent" for part in self.repo.get_parts(user.id, third["id"])))
         self.assertTrue(any("Выводы AI" in item.text for item in self.sent))
         account_queries = [args["accountId"] for name, args in self.tools_a.calls if name in {"invest_get_portfolio", "invest_get_operations"}]
         self.assertEqual(set(account_queries), {"owner-a-second"})

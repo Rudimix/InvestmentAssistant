@@ -304,7 +304,7 @@ class PortfolioReportService:
         if authorization or blocked:
             self.repo.pause_schedule(user_id, reason)
         logger.warning("Report %s failed (%s)", run_id, failure_details(error))
-        return reason+". Откройте /connect, затем возобновите /schedule." if authorization else None
+        return reason+". Откройте /connect, затем повторите /analysis." if authorization else None
 
     async def execute_run(self, run: dict, send: Sender) -> dict:
         """Захватить выполнение, подготовить один раз и возобновить подтверждённую доставку."""

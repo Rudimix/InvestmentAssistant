@@ -22,6 +22,7 @@ from .report_scheduling import ReportScheduler
 from .evidence_service import EvidenceService
 from .evidence_sources import EvidenceHttpClient, source_registry
 from .forecast_engines import ForecastEngines
+from .hypothesis_expiration import HypothesisExpiryWorker
 
 
 def build_dispatcher(settings: Settings, connections: Connections,
@@ -66,12 +67,15 @@ async def run(settings: Settings) -> None:
         resources.push_async_callback(cancel_update_tasks, dispatcher)
         scheduler = ReportScheduler(reports, bot.send_message)
         resources.push_async_callback(scheduler.stop)
+        expiration = HypothesisExpiryWorker(connections, bot.send_message)
+        resources.push_async_callback(expiration.stop)
         try:
             await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS], request_timeout=10)
         except (TelegramNetworkError, TelegramRetryAfter, TelegramServerError) as error:
             logging.getLogger(__name__).warning("Меню Telegram не обновилось (%s). Запускаем обработку команд.",
                                                 type(error).__name__)
         scheduler.start()
+        expiration.start()
         await dispatcher.start_polling(bot, close_bot_session=False)
 
 

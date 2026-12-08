@@ -217,11 +217,12 @@ def parse_calendar_rule(text: str, zone_name: str) -> CalendarRule:
 class ReportScheduler:
     """Один фоновый обработчик с сохраняемой очередью и ограниченной конкуренцией."""
 
-    def __init__(self, reports: PortfolioReportService, send: Sender):
+    def __init__(self, reports: PortfolioReportService, send: Sender, *, schedule_enabled: bool = False):
         self.reports = reports
         self.repo = reports.repo
         self.send = send
         self.clock = reports.clock
+        self.schedule_enabled = schedule_enabled
         self._jobs: dict[int, asyncio.Task] = {}
         self._loop_task: asyncio.Task | None = None
         self._wake = asyncio.Event()
@@ -245,14 +246,17 @@ class ReportScheduler:
         if self._closing:
             return
         now = self.clock()
-        for schedule in self.repo.due_schedules(now):
-            try:
-                rule = rule_from_dict(schedule["rule"])
-                next_at = rule.next_after(now)
-                self.repo.enqueue_schedule(schedule, next_at, now, latest_due(rule, now))
-            except (ValueError, KeyError, TypeError):
-                self.repo.pause_schedule(schedule["user_id"], "правило требует повторной настройки через /schedule")
+        if self.schedule_enabled:
+            for schedule in self.repo.due_schedules(now):
+                try:
+                    rule = rule_from_dict(schedule["rule"])
+                    next_at = rule.next_after(now)
+                    self.repo.enqueue_schedule(schedule, next_at, now, latest_due(rule, now))
+                except (ValueError, KeyError, TypeError):
+                    self.repo.pause_schedule(schedule["user_id"], "правило требует повторной настройки")
         for run in self.repo.ready_runs(now):
+            if not self.schedule_enabled and run["origin"] == "scheduled":
+                continue
             if len(self._jobs) >= 4:
                 break
             user_id = run["user_id"]

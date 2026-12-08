@@ -20,7 +20,8 @@ class FormattingTests(unittest.TestCase):
     def test_journal(self):
         self.assertIn("пуст", format_journal([]))
         d = Decision(3, 1, "sell", "BRZ6", "Нефть подешевеет", 80, NOW, exit_price=75, closed_at=NOW)
-        self.assertEqual(format_journal([d]), "#3 Продажа BRZ6 по 80 (01.11.2026, закрыто по 75)\n«Нефть подешевеет»")
+        self.assertEqual(format_journal([d]),
+                         "#3 Продажа BRZ6 по 80 (01.11.2026, закрыто по 75)\n«Нефть подешевеет»\n✅ Гипотеза подтвердилась")
 
     def test_reviews_summary(self):
         self.assertIn("нет", format_reviews([]))

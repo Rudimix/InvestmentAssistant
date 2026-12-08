@@ -14,8 +14,9 @@ from aiogram import Bot
 from aiogram.methods import SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from _support import TEST_TOKEN, make_connections
+from _support import TEST_TOKEN, future_expiration, make_connections
 from investment_journal.__main__ import build_dispatcher
+from investment_journal.bot import COMMANDS
 from investment_journal.config import load_settings
 from investment_journal.portfolio_reports import PortfolioReportService
 from investment_journal.report_scheduling import IntervalRule
@@ -127,6 +128,7 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         await self.send("buy")
         self.assertIn("Собственную".lower(), self.sent[-1].text.lower())
         await self.send("Ожидаю рост бизнеса при сохранении прибыли")
+        await self.send(future_expiration())
         self.assertIn("Записано", self.sent[-1].text)
         decisions = self.connections.repo.list_decisions(self.connections.user(7).id)
         source = self.connections.repo.hypothesis_sources(self.connections.user(7).id, "2000000001", decisions[0].id)[0]
@@ -151,6 +153,7 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/stocks гипотеза "+linked["id"]+" SBER")
         await self.send("buy")
         await self.send("Проверяю гипотезу по исходному прогнозу")
+        await self.send(future_expiration())
         await self.send("/review")
         self.assertIn("горизонт ещё не завершён", self.sent[-1].text)
         self.assertEqual(repo.latest_forecast_observation(owner, "2000000001", forecast.id)["status"], "intermediate")
@@ -270,6 +273,7 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.connections.journal = journal
         await self.send("buy")
         await self.send("Проверяемая гипотеза по прогнозу")
+        await self.send(future_expiration())
         await self.send("/journal")
         self.assertNotIn("/stocks", self.sent[-1].text)
         self.assertNotIn(record["id"], self.sent[-1].text)
@@ -432,6 +436,7 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         await self.click("Записать гипотезу")
         for text in ("buy", "SIZ6", "Проверяю исходное предположение по данным портфеля"):
             await self.send(text)
+        await self.send(future_expiration())
         decisions = self.connections.repo.list_decisions(user.id)
         self.assertEqual(len(decisions), 1)
         sources = self.connections.repo.hypothesis_sources(user.id, run["account_id"], decisions[0].id)
@@ -453,73 +458,26 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         users = [self.connections.user(chat_id) for chat_id in (7, 8)]
         self.assertTrue(all(self.connections.repo.last_run(user.id)["state"] == "delivered" for user in users))
 
-    async def test_interval_wizard_preview_save_pause_and_resume(self):
+    async def test_schedule_unavailable_in_menu_command_and_old_buttons(self):
+        self.assertNotIn("schedule", dict(COMMANDS))
+        await self.send("/help")
+        self.assertNotIn("/schedule", self.sent[-1].text)
         await self.send("/schedule")
-        await self.click("Интервал")
-        await self.click("Москва")
-        await self.send("6ч 17.11.2026 09:00")
-        self.assertIn("09:00 +0300", self.sent[-1].text)
-        _, save = self.button("Сохранить")
-        old_save = save.callback_data
-        await self.click("Сохранить")
-        user = self.connections.user(7)
-        saved = self.connections.repo.get_schedule(user.id)
-        self.assertEqual(saved["rule"]["value"], 6)
-        self.assertEqual(saved["rule"]["timezone"], "Europe/Moscow")
-        self.assertTrue(saved["enabled"])
-        await self.click("Сохранить", data=old_save)
-        self.assertEqual(self.connections.repo.get_schedule(user.id)["revision"], saved["revision"])
-        await self.click("Пауза")
-        self.assertFalse(self.connections.repo.get_schedule(user.id)["enabled"])
-        await self.click("Возобновить")
-        await self.click("Сохранить")
-        self.assertTrue(self.connections.repo.get_schedule(user.id)["enabled"])
-
-    async def test_calendar_cancel_and_callback_owner_isolation(self):
-        await self.send("/schedule")
-        before = len(self.sent)
-        await self.click("Календарь", actor_id=8)
-        self.assertEqual(len(self.sent), before)
-        self.assertIsNone(self.connections.repo.get_schedule(self.connections.user(8).id))
-        await self.click("Календарь")
-        await self.send("Asia/Yekaterinburg")
-        await self.send("пн,ср,пт 19:00")
-        await self.click("Сохранить")
-        user = self.connections.user(7)
-        saved = self.connections.repo.get_schedule(user.id)
-        self.assertEqual(saved["rule"]["weekdays"], [0, 2, 4])
-        self.assertEqual(saved["rule"]["local_time"], "19:00")
-        await self.click("Интервал")
-        await self.click("UTC")
-        await self.send("3д")
-        await self.click("Отмена")
-        self.assertEqual(self.connections.repo.get_schedule(user.id), saved)
-        rebuilt = build_dispatcher(load_settings({"TELEGRAM_BOT_TOKEN": "42:TEST"}, dotenv=None), self.connections)
-        self.dp = rebuilt
-        await self.send("/schedule")
-        self.assertIn("Asia/Yekaterinburg", self.sent[-1].text)
-
-    async def test_weekly_rolling_period_sections_preview_and_manual_independence(self):
-        await self.send("/schedule")
-        await self.click("Календарь")
-        await self.click("Москва")
-        await self.send("пн 09:00")
-        self.assertIn("30 завершённых календарных дней", self.sent[-1].text)
-        await self.click("Период анализа")
-        await self.send("45")
-        self.assertIn("45 завершённых календарных дней", self.sent[-1].text)
-        await self.click("Период анализа")
-        await self.send("30")
-        await self.click("Разделы")
-        await self.click("Все разделы")
-        self.assertIn("анализ, советы, подбор акций", self.sent[-1].text)
-        await self.click("Сохранить")
-        user = self.connections.user(7)
-        schedule = self.connections.repo.get_schedule(user.id)
-        self.assertEqual(json.loads(schedule["analysis_policy"]), {"kind": "rolling", "days": 30})
-        self.assertEqual(json.loads(schedule["sections"]), ["analysis", "advice", "screening"])
-        await self.send("/analysis 7 UTC")
-        self.assertEqual(self.connections.repo.get_schedule(user.id), schedule)
+        disabled = self.sent[-1].text
+        self.assertIn("отключены", disabled)
+        self.assertIn("/analysis", disabled)
+        message = Message(message_id=15, date=NOW, chat=Chat(id=7, type="private"), text="Старое расписание")
+        for actor in (8, 7):
+            number = next(self.callback_numbers)
+            callback = CallbackQuery(id=str(number), from_user=User(id=actor, is_bot=False, first_name="Test"),
+                                     chat_instance="test", data="schedule:7:resume", message=message)
+            before = len(self.sent)
+            await self.dp.feed_update(self.bot, Update(update_id=number, callback_query=callback))
+            self.assertEqual(self.sent[before:], [self.sent[-1]] if actor == 7 else [])
+        self.assertEqual(self.sent[-1].text, disabled)
+        self.assertIsNone(self.connections.repo.get_schedule(self.connections.user(7).id))
+        await self.send("/analysis")
+        self.assertEqual(self.connections.repo.last_run(self.connections.user(7).id)["state"], "delivered")
 
     async def test_switch_account_during_generation_cancels_old_report(self):
         user = self.connections.user(7)
@@ -550,7 +508,7 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(item.parse_mode == "HTML" for item in self.sent))
         self.assertEqual(self.connections.repo.last_run(user.id)["state"], "cancelled")
 
-    async def test_disconnect_before_delivery_pauses_and_reconnect_requires_resume(self):
+    async def test_disconnect_before_delivery_cancels_report_and_reconnect_leaves_schedule_off(self):
         user = self.connections.user(7)
         rule = IntervalRule(6, "hours", NOW+timedelta(hours=6), "Europe/Moscow")
         self.connections.repo.save_schedule(user.id, "2000000001", rule.to_dict(), rule.first_at)
@@ -576,6 +534,5 @@ class PortfolioDispatcherTests(unittest.IsolatedAsyncioTestCase):
         await self.send(TEST_TOKEN)
         self.assertFalse(self.connections.repo.get_schedule(user.id)["enabled"])
         await self.send("/schedule")
-        await self.click("Возобновить")
-        await self.click("Сохранить")
-        self.assertTrue(self.connections.repo.get_schedule(user.id)["enabled"])
+        self.assertIn("отключены", self.sent[-1].text)
+        self.assertFalse(self.connections.repo.get_schedule(user.id)["enabled"])

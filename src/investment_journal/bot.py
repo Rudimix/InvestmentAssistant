@@ -5,7 +5,7 @@
 """
 
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 
 from aiogram import F, Router
@@ -26,8 +26,8 @@ from .stock_ui import register_stock_handlers
 from .forecast_observation import refresh_forecast, observation_lines
 from .forecast_ui import register_forecast_handlers
 from .connections import Connections, NotConnected, looks_like_token
-from .formatting import (format_accounts, format_journal, format_portfolio, format_review, format_reviews,
-                         format_stats)
+from .formatting import (MOSCOW, format_accounts, format_journal, format_portfolio, format_review, format_reviews,
+                         format_stats, hypothesis_time)
 from .message_formatting import answer_formatted, message_parts
 from .journal import JournalError, JournalService
 from .llm import InvestmentAgent, LlmError
@@ -36,7 +36,6 @@ from .mcp_client import ToolError
 from .models import DECISION_KINDS, DecisionDraft
 from .portfolio_reports import PortfolioReportService
 from .schedule_ui import cmd_schedule, register_schedule_handlers
-from .report_scheduling import rule_from_dict, schedule_preview
 
 HELP = (
     "Я веду журнал инвестиционных гипотез и беру данные из ваших Т-Инвестиций через MCP.\n\n"
@@ -52,11 +51,10 @@ HELP = (
     "/profile — цели и ограничения портфеля\n"
     "/advice — история предложений и их основания\n"
     "/stocks — подбор акций российского бизнеса\n"
-    "/schedule — частота, период анализа и разделы автоматического отчёта\n"
-    "/idea — записать гипотезу (buy/sell/hold) с текущей ценой\n"
+    "/idea — записать гипотезу (buy/sell/hold) с ценой и сроком окончания\n"
     "/journal — все записи журнала\n"
     "/review — проверить открытые гипотезы по текущим ценам\n"
-    "/close НОМЕР — закрыть гипотезу по текущей цене\n"
+    "/close НОМЕР — досрочно закрыть гипотезу по текущей цене\n"
     "/reset — забыть историю диалога\n\n"
     "Любой другой текст — вопрос ассистенту в свободной форме (если подключена LLM)."
 )
@@ -84,7 +82,6 @@ COMMANDS = (
     ("profile", "Цели и ограничения портфеля"),
     ("advice", "Предложения и их основания"),
     ("stocks", "Подбор акций российского бизнеса"),
-    ("schedule", "Настроить автоматические отчёты"),
     ("stats", "Статистика и график свечей: /stats SBER 1d 30"),
     ("idea", "Записать гипотезу"),
     ("review", "Проверить открытые гипотезы"),
@@ -104,6 +101,7 @@ class IdeaForm(StatesGroup):
     kind = State()
     ticker = State()
     hypothesis = State()
+    expiration = State()
 
 
 class ConnectForm(StatesGroup):
@@ -206,14 +204,7 @@ async def cmd_account(message: Message, command: CommandObject, connections: Con
             await message.answer("Подключение изменилось. Получите список счетов заново через /accounts.")
             return
         connections.select_account(message.chat.id, account.id)
-        schedule = connections.repo.get_schedule(user.id)
-    text = f"Для /portfolio выбран счёт «{account.name or account.id}»."
-    if schedule is not None and schedule["enabled"]:
-        rule = rule_from_dict(schedule["rule"])
-        now = reports.clock() if reports else datetime.now(timezone.utc)
-        text += "\nАвтоматические отчёты переключены на этот счёт.\n" + schedule_preview(
-            account.id, rule, now, schedule["next_run_at"], json.loads(schedule["analysis_policy"]), json.loads(schedule["sections"]))
-    await message.answer(text)
+    await message.answer(f"Для /portfolio выбран счёт «{account.name or account.id}».")
 
 
 def parse_stats_args(args: str | None) -> tuple[str, str, int]:
@@ -342,17 +333,42 @@ async def idea_hypothesis(message: Message, state: FSMContext, connections: Conn
     except JournalError as exc:
         await message.answer(str(exc))
         return
+    await state.update_data(hypothesis=draft.hypothesis)
+    await state.set_state(IdeaForm.expiration)
+    tomorrow = datetime.now(MOSCOW) + timedelta(days=1)
+    await message.answer("Когда нужно подвести итог? Введите дату и время по Москве в формате ДД.ММ.ГГГГ ЧЧ:ММ.\n"
+                         f"Например, {tomorrow:%d.%m.%Y} 18:30.")
+
+
+async def idea_expiration(message: Message, state: FSMContext, connections: Connections) -> None:
+    try:
+        expires_at = datetime.strptime(message.text.strip(), "%d.%m.%Y %H:%M").replace(tzinfo=MOSCOW).astimezone(timezone.utc)
+    except ValueError:
+        await message.answer("Введите дату и время по Москве в формате ДД.ММ.ГГГГ ЧЧ:ММ.")
+        return
+    if expires_at <= datetime.now(timezone.utc):
+        await message.answer("Укажите срок окончания в будущем.")
+        return
+    data = await state.get_data()
+    user = connections.user(message.chat.id)
+    draft = DecisionDraft(user.id, data["kind"], data["ticker"], data["hypothesis"], expires_at)
     source = data.get("advice_source")
     if not source:
         await state.clear()
     try:
         async with connections.journal(message.chat.id) as journal:
             decision = await journal.record(draft, source)
-    except (ToolError, JournalError) as exc:
+    except ToolError as exc:
         await message.answer(f"Не удалось получить цену {draft.ticker}: {exc}. Гипотеза не сохранена.")
         return
+    except JournalError as exc:
+        await message.answer(str(exc))
+        return
     await state.clear()
-    await message.answer(f"Записано #{decision.id}: {decision.kind} {decision.ticker} по {decision.entry_price:g}")
+    caption = f"Записано #{decision.id}: {decision.kind} {decision.ticker} по {decision.entry_price:g}"
+    if decision.expires_at is not None:
+        caption += f"\nСрок окончания · {hypothesis_time(decision.expires_at)}"
+    await message.answer(caption)
 
 
 async def cmd_journal(message: Message, connections: Connections) -> None:
@@ -392,7 +408,14 @@ async def cmd_review(message: Message, connections: Connections, reports: Portfo
     except ToolError as exc:
         await message.answer(f"Не удалось получить цены: {exc}")
         return
-    await answer_formatted(message, "Проверка гипотез\n\n" + format_reviews(reviews))
+    now = datetime.now(timezone.utc)
+    overdue = [f"#{d.id} {d.ticker}" for d in connections.repo.list_decisions(user.id, open_only=True) if d.is_overdue(now)]
+    sections = ["Проверка гипотез"]
+    if reviews or not overdue:
+        sections.append(format_reviews(reviews))
+    if overdue:
+        sections.append("Срок истёк, ожидаем итоговую цену\n" + "\n".join(overdue))
+    await answer_formatted(message, "\n\n".join(sections))
     if reports:
         account = connections.selected_account(message.chat.id)
         forecast_ids = set()
@@ -484,6 +507,7 @@ HANDLERS = (
     (idea_kind, (IdeaForm.kind, F.text)),
     (idea_ticker, (IdeaForm.ticker, F.text)),
     (idea_hypothesis, (IdeaForm.hypothesis, F.text)),
+    (idea_expiration, (IdeaForm.expiration, F.text)),
     (free_text, (F.text,)),
 )
 

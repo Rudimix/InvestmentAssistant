@@ -1,8 +1,10 @@
 """Общие заглушки для тестов."""
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 import sys
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -37,6 +39,10 @@ INSTRUMENTS = {"SIZ6": ("SiZ6", "SPBFUT"), "BRZ6": ("BRZ6", "SPBFUT"), "SBER": (
 
 def value(number) -> dict:
     return {"value": str(number)}
+
+
+def future_expiration():
+    return (datetime.now(ZoneInfo("Europe/Moscow")) + timedelta(days=1)).strftime("%d.%m.%Y %H:%M")
 
 
 class FakeToolClient:

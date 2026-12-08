@@ -23,6 +23,11 @@ def create_version_one(path):
         db.execute("INSERT INTO report_runs(id,user_id,account_id,origin,request_key,state,attempts,payload,created_at,updated_at) "
                    "VALUES('run',1,'account','manual','message','retry',2,'{}','2026-11-01','2026-11-01')")
         db.execute("INSERT INTO report_parts VALUES('run',1,'Saved part','sent',42)")
+        db.executemany("INSERT INTO report_runs(id,user_id,account_id,origin,request_key,state,created_at,updated_at) "
+                       "VALUES(?,1,'account','scheduled',?,?,'2026-11-02','2026-11-02')",
+                       [(state, state, state) for state in ("queued", "running", "delivered")])
+        db.execute("INSERT INTO report_parts VALUES('running',1,'Pending confirmation','sending',NULL)")
+        db.execute("INSERT INTO report_parts VALUES('delivered',1,'Delivered scheduled part','sent',43)")
         db.commit()
 
 
@@ -36,15 +41,20 @@ class AnalysisMigrationTests(unittest.TestCase):
             for _ in range(2):
                 repo = JournalRepository(target)
                 try:
-                    self.assertEqual(repo._db.execute("PRAGMA user_version").fetchone()[0], 2)
+                    self.assertEqual(repo._db.execute("PRAGMA user_version").fetchone()[0], storage.LATEST_SCHEMA_VERSION)
                     self.assertEqual(repo.get_credentials(1), (b"encrypted-test-token", "account"))
                     self.assertEqual(repo.list_decisions(1)[0].hypothesis, "Keep hypothesis")
+                    self.assertIsNone(repo.list_decisions(1)[0].expires_at)
                     run = repo.get_run(1, "run")
                     self.assertEqual((run["state"], run["attempts"], run["payload"]), ("retry", 2, "{}"))
                     self.assertEqual((run["report_kind"], run["manifest"], run["resolved_period"]), ("analysis", "{}", None))
                     schedule = repo.get_schedule(1)
                     self.assertEqual(schedule["analysis_policy"], '{"kind":"legacy_delivered"}')
-                    self.assertEqual((schedule["enabled"], schedule["revision"]), (1, 3))
+                    self.assertEqual((schedule["enabled"], schedule["revision"]), (0, 4))
+                    self.assertEqual(repo.get_run(1, "queued")["state"], "cancelled")
+                    self.assertEqual(repo.get_run(1, "running")["state"], "delivery_unknown")
+                    self.assertEqual(repo.get_run(1, "delivered")["state"], "delivered")
+                    self.assertEqual(repo.get_parts(1, "delivered")[0]["message_id"], 43)
                     part = repo._db.execute("SELECT * FROM report_parts WHERE run_id='run'").fetchone()
                     self.assertEqual((part["state"], part["message_id"]), ("sent", 42))
                 finally:
@@ -63,7 +73,7 @@ class AnalysisMigrationTests(unittest.TestCase):
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
                 columns = {row[1] for row in db.execute("PRAGMA table_info(report_runs)")}
                 self.assertNotIn("report_kind", columns)
-                self.assertEqual(db.execute("SELECT count(*) FROM report_parts").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT count(*) FROM report_parts").fetchone()[0], 3)
                 self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='investor_profiles'").fetchone())
                 self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'evidence_search%'").fetchone())
             repo = JournalRepository(path)
@@ -87,6 +97,6 @@ class AnalysisMigrationTests(unittest.TestCase):
             path = Path(temporary) / "journal.db"
             create_version_one(path)
             with closing(sqlite3.connect(path)) as db:
-                db.execute("PRAGMA user_version=3")
+                db.execute(f"PRAGMA user_version={storage.LATEST_SCHEMA_VERSION + 1}")
             with self.assertRaises(ValueError):
                 JournalRepository(path)

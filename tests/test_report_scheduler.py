@@ -41,7 +41,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.temporary = None
         self.sent = []
         self.reports = PortfolioReportService(self.connections, clock=lambda: self.now)
-        self.scheduler = ReportScheduler(self.reports, self.send)
+        self.scheduler = ReportScheduler(self.reports, self.send, schedule_enabled=True)
         self.rule = IntervalRule(6, "hours", NOW, "Europe/Moscow")
         self.schedule = self.repo.save_schedule(self.user.id, "2000000001", self.rule.to_dict(), NOW)
 
@@ -56,7 +56,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(message_id=len(self.sent))
 
     async def test_two_schedulers_observe_one_occurrence(self):
-        other = ReportScheduler(self.reports, self.send)
+        other = ReportScheduler(self.reports, self.send, schedule_enabled=True)
         try:
             await asyncio.gather(self.scheduler.tick(), other.tick())
             await asyncio.gather(drain(self.scheduler), drain(other))
@@ -191,7 +191,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.repo = JournalRepository(path)
         self.connections = Connections(self.repo, previous._cipher, previous._settings, previous._opener)
         self.reports = PortfolioReportService(self.connections, clock=lambda: self.now)
-        self.scheduler = ReportScheduler(self.reports, self.send)
+        self.scheduler = ReportScheduler(self.reports, self.send, schedule_enabled=True)
         self.now += timedelta(seconds=46)
         await self.scheduler.tick()
         await drain(self.scheduler)

@@ -55,6 +55,7 @@ class DecisionDraft:
     kind: str
     ticker: str
     hypothesis: str
+    expires_at: datetime | None = None
 
 
 @dataclass
@@ -81,11 +82,16 @@ class Decision:
     created_at: datetime
     exit_price: float | None = None
     closed_at: datetime | None = None
+    expires_at: datetime | None = None
+    exit_price_at: datetime | None = None
 
     @property
     def is_open(self) -> bool:
         """Решение ещё не закрыто."""
         return self.closed_at is None
+
+    def is_overdue(self, now: datetime) -> bool:
+        return self.is_open and self.expires_at is not None and self.expires_at <= now
 
 
 @dataclass

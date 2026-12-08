@@ -73,7 +73,7 @@ CREATE TABLE report_parts (
 );
 """
 
-LATEST_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = 3
 
 ANALYSIS_SCHEMA = """
 ALTER TABLE report_runs ADD COLUMN report_kind TEXT NOT NULL DEFAULT 'analysis';
@@ -195,6 +195,22 @@ CREATE TABLE forecast_observations (
 """
 
 
+HYPOTHESIS_EXPIRATION_SCHEMA = """
+ALTER TABLE decisions ADD COLUMN expires_at TEXT;
+ALTER TABLE decisions ADD COLUMN exit_price_at TEXT;
+ALTER TABLE decisions ADD COLUMN expiry_retry_at TEXT;
+CREATE INDEX decision_expiration ON decisions(expires_at) WHERE closed_at IS NULL AND expires_at IS NOT NULL;
+UPDATE report_schedules SET enabled=0,revision=revision+1,pause_reason='Автоматические отчёты отключены' WHERE enabled=1;
+UPDATE report_parts SET state='unknown' WHERE state='sending' AND run_id IN (
+    SELECT id FROM report_runs WHERE origin='scheduled' AND state='running'
+);
+UPDATE report_runs SET state=CASE WHEN EXISTS (
+    SELECT 1 FROM report_parts WHERE run_id=report_runs.id AND state='unknown'
+) THEN 'delivery_unknown' ELSE 'cancelled' END, lease_owner=NULL, lease_until=NULL, retry_at=NULL
+WHERE origin='scheduled' AND state IN ('queued','retry','running');
+"""
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -234,6 +250,13 @@ class JournalRepository:
         if version == 1:
             try:
                 self._db.executescript("BEGIN IMMEDIATE;\n" + ANALYSIS_SCHEMA + "\nPRAGMA user_version = 2;\nCOMMIT;")
+            except Exception:
+                self._db.rollback()
+                raise
+            version = 2
+        if version == 2:
+            try:
+                self._db.executescript("BEGIN IMMEDIATE;\n" + HYPOTHESIS_EXPIRATION_SCHEMA + "\nPRAGMA user_version = 3;\nCOMMIT;")
             except Exception:
                 self._db.rollback()
                 raise
@@ -1113,10 +1136,14 @@ class JournalRepository:
             return self._insert_decision(draft, entry_price, created_at)
 
     def _insert_decision(self, draft: DecisionDraft, entry_price: float, created_at: datetime) -> Decision:
+        expires_at = timestamp(draft.expires_at) if draft.expires_at is not None else None
+        if expires_at is not None and expires_at <= timestamp(created_at):
+            raise ValueError("Укажите срок окончания в будущем")
         cur = self._db.execute(
-            "INSERT INTO decisions (user_id, kind, ticker, hypothesis, entry_price, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (draft.user_id, draft.kind, draft.ticker.upper(), draft.hypothesis, entry_price, created_at.isoformat()),
+            "INSERT INTO decisions (user_id, kind, ticker, hypothesis, entry_price, created_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (draft.user_id, draft.kind, draft.ticker.upper(), draft.hypothesis, entry_price, created_at.isoformat(),
+             _utc_text(expires_at) if expires_at else None),
         )
         return Decision(
             id=cur.lastrowid,
@@ -1126,6 +1153,7 @@ class JournalRepository:
             hypothesis=draft.hypothesis,
             entry_price=entry_price,
             created_at=created_at,
+            expires_at=expires_at,
         )
 
     def linked_decision(self, user_id: int, account_id: str, request_key: str) -> Decision | None:
@@ -1201,15 +1229,40 @@ class JournalRepository:
         rows = self._db.execute(sql + " ORDER BY id", (user_id,)).fetchall()
         return [self._to_decision(r) for r in rows]
 
-    def close_decision(self, decision: Decision, exit_price: float, closed_at: datetime | None = None) -> Decision:
+    def due_decisions(self, now: datetime, limit: int = 20) -> list[Decision]:
+        at = _utc_text(now)
+        rows = self._db.execute(
+            "SELECT * FROM decisions WHERE closed_at IS NULL AND expires_at<=? "
+            "AND (expiry_retry_at IS NULL OR expiry_retry_at<=?) ORDER BY expires_at,id LIMIT ?", (at, at, limit),
+        ).fetchall()
+        return [self._to_decision(row) for row in rows]
+
+    def defer_expiration(self, decision: Decision, retry_at: datetime) -> None:
+        with self._db:
+            self._db.execute("UPDATE decisions SET expiry_retry_at=? WHERE id=? AND user_id=? AND closed_at IS NULL",
+                             (_utc_text(retry_at), decision.id, decision.user_id))
+
+    def close_decision(self, decision: Decision, exit_price: float, closed_at: datetime | None = None,
+                       *, exit_price_at: datetime | None = None) -> Decision | None:
         closed_at = closed_at or _now()
-        self._db.execute(
-            "UPDATE decisions SET exit_price = ?, closed_at = ? WHERE id = ?",
-            (exit_price, closed_at.isoformat(), decision.id),
-        )
-        self._db.commit()
+        closed_text = _utc_text(closed_at)
+        deadline = "expires_at IS NULL OR expires_at>?"
+        params = (closed_text,)
+        if exit_price_at is not None:
+            deadline = "expires_at<=? AND expires_at>=?"
+            params = (closed_text, _utc_text(exit_price_at))
+        with self._db:
+            changed = self._db.execute(
+                "UPDATE decisions SET exit_price=?,closed_at=?,exit_price_at=?,expiry_retry_at=NULL "
+                "WHERE id=? AND user_id=? AND closed_at IS NULL AND (" + deadline + ")",
+                (exit_price, closed_text, _utc_text(exit_price_at) if exit_price_at else None,
+                 decision.id, decision.user_id, *params),
+            ).rowcount
+        if not changed:
+            return None
         decision.exit_price = exit_price
         decision.closed_at = closed_at
+        decision.exit_price_at = exit_price_at
         return decision
 
     @staticmethod
@@ -1224,4 +1277,6 @@ class JournalRepository:
             created_at=datetime.fromisoformat(row["created_at"]),
             exit_price=row["exit_price"],
             closed_at=datetime.fromisoformat(row["closed_at"]) if row["closed_at"] else None,
+            expires_at=timestamp(row["expires_at"]) if row["expires_at"] else None,
+            exit_price_at=timestamp(row["exit_price_at"]) if row["exit_price_at"] else None,
         )

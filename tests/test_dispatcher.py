@@ -9,7 +9,7 @@ from aiogram import Bot
 from aiogram.methods import DeleteMessage, SendMessage
 from aiogram.types import Chat, Message, Update, User
 
-from _support import TEST_TOKEN, FakeToolClient, make_connections
+from _support import TEST_TOKEN, FakeToolClient, future_expiration, make_connections
 from investment_journal.__main__ import build_dispatcher
 from investment_journal.bot import COMMANDS
 from investment_journal.config import load_settings
@@ -69,7 +69,9 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/idea")
         await self.send("buy")
         await self.send("SiZ6")
-        self.assertEqual(await self.send("Рубль ослабнет после снижения ставки"), "Записано #1: buy SIZ6 по 90000")
+        self.assertIn("по Москве", await self.send("Рубль ослабнет после снижения ставки"))
+        self.assertIn("в будущем", await self.send("01.01.2000 12:00"))
+        self.assertIn("Записано #1: buy SIZ6 по 90000", await self.send(future_expiration()))
         self.tools.prices["SIZ6"] = 93000.0
         self.assertIn("подтверждается 1", await self.send("/review"))
         self.assertIn("не настроен", await self.send("какой у меня портфель?"))

@@ -1,5 +1,7 @@
 """Сценарии журнала: зафиксировать гипотезу, оценить, закрыть."""
 
+from datetime import datetime, timezone
+
 from .analytics import DecisionReview, review_decision
 from .market import MarketDataService
 from .models import DECISION_KINDS, Decision, DecisionDraft, User
@@ -39,18 +41,21 @@ class JournalService:
             if previous:
                 return previous
         price = await self.market.last_price(draft.ticker)
+        created_at = datetime.now(timezone.utc)
+        if draft.expires_at is not None and draft.expires_at <= created_at:
+            raise JournalError("Укажите срок окончания в будущем")
         if advice_source:
             try:
                 if advice_source.get("source_kind") == "screening":
                     if draft.ticker.upper() != advice_source["ticker"].upper():
                         raise ValueError("Тикер должен совпадать с выбранной бумагой подборки")
                     return self.repo.add_screening_decision(draft, price, advice_source["account_id"],
-                        advice_source["screening_id"], advice_source["request_key"])
+                        advice_source["screening_id"], advice_source["request_key"], created_at)
                 return self.repo.add_advice_decision(draft, price, advice_source["account_id"],
-                                                     advice_source["proposal_id"], advice_source["request_key"])
+                                                     advice_source["proposal_id"], advice_source["request_key"], created_at)
             except ValueError as exc:
                 raise JournalError(str(exc)) from exc
-        return self.repo.add_decision(draft, price)
+        return self.repo.add_decision(draft, price, created_at)
 
     async def review(self, user: User, open_only: bool = True) -> list[DecisionReview]:
         """Оценить решения пользователя по текущим ценам (закрытые — по цене закрытия)."""
@@ -59,6 +64,8 @@ class JournalService:
         for d in self.repo.list_decisions(user.id, open_only=open_only):
             if not d.is_open:
                 reviews.append(review_decision(d, d.exit_price))
+                continue
+            if d.is_overdue(datetime.now(timezone.utc)):
                 continue
             if d.ticker not in cache:
                 cache[d.ticker] = await self.market.last_price(d.ticker)
@@ -71,6 +78,10 @@ class JournalService:
             raise JournalError(f"Решение #{decision_id} не найдено")
         if not decision.is_open:
             raise JournalError(f"Решение #{decision_id} уже закрыто")
+        if decision.is_overdue(datetime.now(timezone.utc)):
+            raise JournalError(f"Срок гипотезы #{decision_id} истёк. Бот проверяет цену на момент окончания.")
         price = await self.market.last_price(decision.ticker)
-        self.repo.close_decision(decision, price)
-        return review_decision(decision, price)
+        closed = self.repo.close_decision(decision, price)
+        if closed is None:
+            raise JournalError(f"Ручное закрытие гипотезы #{decision_id} недоступно. Проверьте /journal.")
+        return review_decision(closed, price)

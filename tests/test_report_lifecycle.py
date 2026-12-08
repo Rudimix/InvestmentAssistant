@@ -17,7 +17,6 @@ from investment_journal import __main__ as entrypoint
 from investment_journal.config import load_settings
 from investment_journal.mcp_client import ToolError
 from investment_journal.portfolio_reports import PortfolioReportService
-from investment_journal.report_scheduling import IntervalRule
 from investment_journal.storage import JournalRepository, SCHEMA
 from test_portfolio_market import NOW
 from test_portfolio_reports import report_tools
@@ -63,8 +62,7 @@ class ReportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         reports = PortfolioReportService(connections, clock=lambda: NOW)
         dispatcher["reports"] = reports
         user = connections.user(7)
-        rule = IntervalRule(6, "hours", NOW, "UTC")
-        repo.save_schedule(user.id, "2000000001", rule.to_dict(), NOW)
+        repo.create_run(user.id, "2000000001", "manual", "queued", NOW)
         events = []
         both_started = asyncio.Event()
         active = 0
